@@ -5,6 +5,7 @@ import importlib
 import json
 import sqlite3
 import subprocess
+import sys
 from contextlib import closing
 from pathlib import Path
 
@@ -159,3 +160,82 @@ def test_wiki_classification_keeps_active_pilot_refusal(
     with pytest.raises(backend.JournalError, match=expected):
         host._disabled(active)
     assert (data / "feedback.db").read_bytes() == before
+
+
+@pytest.mark.parametrize("invalid", ["previous", "candidate", "executable", "deleted"])
+def test_weekly_wrapper_checks_both_blobs_and_mode_on_host_and_planner(
+    repository, modules, monkeypatch, tmp_path, invalid, capsys
+):
+    """Only the reviewed blob-to-blob transition can reach either side's phases."""
+    planner, backend = modules
+    root, _ = repository
+    wrapper = planner.WIKI_UPDATE_WRAPPER
+    # Synthetic objects exercise both real Git readers without needing old
+    # release objects in a shallow CI checkout. The production pins are fixed.
+    previous = commit(root, {wrapper: "legacy\n"})
+    candidate = commit(root, {wrapper: "published\n"})
+
+    def git_object(rev):
+        return git(root, "rev-parse", rev + ":" + wrapper).strip()
+
+    monkeypatch.setattr(
+        planner,
+        "WIKI_UPDATE_TRANSITION",
+        b":100644 100644 "
+        + git_object(previous)
+        + b" "
+        + git_object(candidate)
+        + b" M",
+    )
+    operation = tmp_path / "operation"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["deploy_release", *plan_args(root, previous, candidate, operation)],
+    )
+    assert planner.main() == 0
+    capsys.readouterr()
+    plan = json.loads((operation / "plan.json").read_text())
+    assert plan["services"] == ["api"]
+
+    if invalid == "previous":
+        previous = commit(root, {wrapper: "unreviewed previous\n"})
+        candidate = commit(root, {wrapper: "published\n"})
+    elif invalid == "candidate":
+        candidate = commit(root, {wrapper: "unreviewed new\n"})
+    elif invalid == "executable":
+        (root / wrapper).chmod(0o755)
+        candidate = commit(root, {})
+    else:
+        candidate = commit(root, {wrapper: None})
+
+    refused = tmp_path / "refused"
+    monkeypatch.setattr(
+        sys, "argv", ["deploy_release", *plan_args(root, previous, candidate, refused)]
+    )
+    assert planner.main() == 2
+    assert json.loads(capsys.readouterr().err) == {"error": "unsupported_change_scope"}
+    assert not refused.exists()
+
+    install = tmp_path / "install"
+    subprocess.run(["git", "clone", "--quiet", str(root), str(install)], check=True)
+    git(install, "checkout", "--quiet", previous)
+    host = backend.DeploymentHost.__new__(backend.DeploymentHost)
+    host.plan, host.install, host.candidate = plan, install, root
+    host._git = lambda path, *args: git(path, *args).decode().strip()
+    for label, revision in (("previous", previous), ("candidate", candidate)):
+        plan["source"][label + "_commit"] = revision
+        plan["source"][label + "_tree"] = (
+            git(root, "rev-parse", revision + "^{tree}").decode().strip()
+        )
+    with pytest.raises(backend.JournalError, match="unsupported_change_scope"):
+        host._source()
+
+
+def test_weekly_wrapper_candidate_pin_matches_support_agent_source(modules):
+    """Bind the transition to the actual scheduler entry point included in the image."""
+    planner, _ = modules
+    assert (
+        git(ROOT, "hash-object", planner.WIKI_UPDATE_WRAPPER).strip()
+        == planner.WIKI_UPDATE_TRANSITION.split()[3]
+    )

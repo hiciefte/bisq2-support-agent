@@ -46,6 +46,14 @@ WIKI_RUNTIME_MODULES = frozenset(
     }
 )
 
+# Reviewed transition from the MediaWiki wrapper to the published-site importer.
+# Both the planner and host read this raw record from their own Git objects.
+WIKI_UPDATE_WRAPPER = "api/app/scripts/update_wiki.py"
+WIKI_UPDATE_TRANSITION = (
+    b":100644 100644 f387c37f8db694dee9913f41a87f758fad8feedb "
+    b"276c31968fa3fb3007879283404444b25ea19507 M"
+)
+
 
 def full_commit(value: object) -> bool:
     return isinstance(value, str) and bool(re.fullmatch(r"[0-9a-f]{40}", value))
@@ -129,6 +137,8 @@ def changed_paths(repository: Path, previous: str, candidate: str) -> list[str]:
             and not any(part in {"", ".", ".."} for part in path.split("/")),
             "unsupported_source_path",
         )
+        if path == WIKI_UPDATE_WRAPPER:
+            require(header == WIKI_UPDATE_TRANSITION, "unsupported_change_scope")
         paths.append(path)
     require(0 < len(paths) <= 4096, "source_change_count")
     return sorted(paths)
@@ -162,7 +172,7 @@ def classify_services(
             "LICENSE",
         }:
             continue
-        if path in WIKI_RUNTIME_MODULES:
+        if path in WIKI_RUNTIME_MODULES or path == WIKI_UPDATE_WRAPPER:
             selected.add("api")
             continue
         parts = PurePosixPath(path).parts
