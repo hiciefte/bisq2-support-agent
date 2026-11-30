@@ -319,6 +319,7 @@ class DeploymentHost:
         validate_profile(profile)
         validate_approval(approval, plan, profile)
         self.plan, self.profile, self.approval = plan, profile, approval
+        self.wiki_monitoring_transition = False
         self.host = profile["host"]
         self.install = Path(self.host["repository"])
         self.candidate = Path(self.host["candidate"])
@@ -456,8 +457,10 @@ class DeploymentHost:
 
     def _source(self, published=False):
         from deploy_release import (
+            WIKI_MONITORING_TRANSITIONS,
             changed_paths,
             classify_services,
+            is_wiki_monitoring_transition,
             monitoring_hashes,
             preserved_heap_hashes,
             python_runner_hashes,
@@ -508,9 +511,17 @@ class DeploymentHost:
             "deployment-plan-v5",
             "deployment-plan-v6",
         }
+        wiki_monitoring = (
+            self.plan["schema"] == "deployment-plan-v3"
+            and WIKI_MONITORING_TRANSITIONS.keys() <= set(paths)
+            and is_wiki_monitoring_transition(
+                self.candidate, source["previous_commit"], source["candidate_commit"]
+            )
+        )
         require(
             classify_services(
                 paths,
+                wiki_monitoring_transition=wiki_monitoring,
                 include_deployment_tooling=tooling,
                 preserve_bisq2_heap_repair=heap,
                 include_retention_monitoring=monitoring,
@@ -596,6 +607,7 @@ class DeploymentHost:
         self._git(
             self.install, "cat-file", "-e", source["candidate_commit"] + "^{commit}"
         )
+        self.wiki_monitoring_transition = wiki_monitoring
 
     def _heap_worktree(self):
         """Only one unstaged candidate-identical Compose repair may pre-exist."""
@@ -1452,6 +1464,82 @@ class DeploymentHost:
             self.install, "update-index", "--cacheinfo", "100755," + blob + "," + name
         )
 
+    def _signal_prometheus_reload(self, prometheus):
+        self._run(
+            [
+                "docker",
+                "exec",
+                prometheus["Id"],
+                "/bin/promtool",
+                "check",
+                "config",
+                "/etc/prometheus/prometheus.yml",
+            ],
+            "monitoring-config-check",
+        )
+        self._run(
+            ["docker", "kill", "--signal", "HUP", prometheus["Id"]], "monitoring-reload"
+        )
+
+    def _publish_wiki_monitoring(self):
+        """Activate both public files after the validated tooling-v3 transition."""
+        containers = self._inspect()
+        for service, name, mounted in (
+            (
+                "prometheus",
+                "docker/prometheus/alert_rules.yml",
+                "/etc/prometheus/alert_rules.yml",
+            ),
+            (
+                "grafana",
+                "docker/grafana/dashboards/operational_health.json",
+                "/var/lib/grafana/dashboards/operational_health.json",
+            ),
+        ):
+            path = self.install / name
+            expected = digest((self.candidate / name).read_bytes())
+            require(path.resolve(strict=True) == path, "host_monitoring_public_path")
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as stream:
+                info = os.fstat(stream.fileno())
+                require(
+                    stat.S_ISREG(info.st_mode)
+                    and info.st_nlink == 1
+                    and info.st_uid == os.geteuid()
+                    and info.st_size <= 2 * 1024 * 1024
+                    and stat.S_IMODE(info.st_mode) in (0o600, 0o644)
+                    and digest(stream.read()) == expected,
+                    "host_monitoring_public_file",
+                )
+                # The release's private umask can replace a public Git blob at
+                # 0600. Set only these exact reviewed files readable by services.
+                if stat.S_IMODE(info.st_mode) != 0o644:
+                    os.fchmod(stream.fileno(), 0o644)
+                    os.fsync(stream.fileno())
+            output = self._run(
+                ["docker", "exec", containers[service]["Id"], "sha256sum", mounted],
+                "wiki-monitoring-mounted-" + service,
+            )
+            require(
+                output.decode().split() == [expected, mounted],
+                "host_monitoring_mounted_bytes",
+            )
+
+        prometheus = containers["prometheus"]
+        before = self._monitoring_reload_state(prometheus)
+        require(before["success"] == 1, "host_monitoring_reload_drift")
+        self._signal_prometheus_reload(prometheus)
+        deadline = time.monotonic() + self.host["readiness_timeout_seconds"]
+        while True:
+            state = self._monitoring_reload_state(prometheus)
+            if state["success"] == 1 and state["timestamp"] > before["timestamp"]:
+                private_bytes(
+                    self.root / "wiki-monitoring-reload.private.json", encode(state)
+                )
+                return
+            require(time.monotonic() < deadline, "host_monitoring_reload_failed")
+            time.sleep(1)
+
     def _monitoring_reload(self):
         """Publish one HUP only from the latest proved startup reload state."""
         containers = self._inspect()
@@ -1481,21 +1569,7 @@ class DeploymentHost:
             == self._monitoring_expected_state()["reload_timestamp"],
             "host_monitoring_reload_drift",
         )
-        self._run(
-            [
-                "docker",
-                "exec",
-                prometheus["Id"],
-                "/bin/promtool",
-                "check",
-                "config",
-                "/etc/prometheus/prometheus.yml",
-            ],
-            "monitoring-config-check",
-        )
-        self._run(
-            ["docker", "kill", "--signal", "HUP", prometheus["Id"]], "monitoring-reload"
-        )
+        self._signal_prometheus_reload(prometheus)
         deadline = time.monotonic() + self.host["readiness_timeout_seconds"]
         while True:
             state = self._monitoring_reload_state(prometheus)
@@ -2747,6 +2821,8 @@ class DeploymentHost:
             self._configuration()
         if monitoring:
             self._monitoring_reload()
+        elif self.wiki_monitoring_transition:
+            self._publish_wiki_monitoring()
         self._preserved(self._inspect())
         result = {
             "candidate_commit": source["candidate_commit"],

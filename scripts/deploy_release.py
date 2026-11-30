@@ -57,6 +57,27 @@ WIKI_UPDATE_TRANSITION = (
     b"276c31968fa3fb3007879283404444b25ea19507 M"
 )
 
+# This release's dashboard and rule changes are one transition. Keep resource
+# permissions, both endpoint blobs, and the newly added fixture in the identity.
+WIKI_MONITORING_TRANSITIONS = {
+    "docker/grafana/dashboards/operational_health.json": (
+        b":100644 100644 93ea44226629e4bb21c4d84a47a986afd889af92 "
+        b"cc50136a87f24a5e3e186b7b6c58ac049c1535e1 M"
+    ),
+    "docker/prometheus/alert_rules.yml": (
+        b":100644 100644 9d70499673d2df12792a72653168257a7beb3bca "
+        b"23f2961f7ba330c744c069323536e931183c1410 M"
+    ),
+    "docker/prometheus/tests/wiki_update.test.yml": (
+        b":000000 100644 0000000000000000000000000000000000000000 "
+        b"f5f898a6b3d5172d5b532f86dc9778453274772f A"
+    ),
+    "scripts/validate-monitoring-config.sh": (
+        b":100755 100755 34dda2975ae0bb771645475cac5f23cdc72bba86 "
+        b"de94989a163000afaded93ec26d5ee82623de469 M"
+    ),
+}
+
 
 def full_commit(value: object) -> bool:
     return isinstance(value, str) and bool(re.fullmatch(r"[0-9a-f]{40}", value))
@@ -101,7 +122,9 @@ def local_git(repository: Path, *args: str) -> bytes:
     return result.stdout
 
 
-def changed_paths(repository: Path, previous: str, candidate: str) -> list[str]:
+def _raw_changes(
+    repository: Path, previous: str, candidate: str, *paths: str
+) -> list[tuple[bytes, bytes]]:
     raw = local_git(
         repository,
         "diff",
@@ -114,11 +137,28 @@ def changed_paths(repository: Path, previous: str, candidate: str) -> list[str]:
         previous,
         candidate,
         "--",
+        *paths,
     )
     entries = raw.split(b"\0")
     require(entries.pop() == b"" and len(entries) % 2 == 0, "source_diff_format")
+    return list(zip(entries[::2], entries[1::2]))
+
+
+def is_wiki_monitoring_transition(
+    repository: Path, previous: str, candidate: str
+) -> bool:
+    """Compare all four monitored paths, reading only their committed Git objects."""
+    changes = _raw_changes(
+        repository, previous, candidate, *WIKI_MONITORING_TRANSITIONS
+    )
+    return {path: header for header, path in changes} == {
+        path.encode(): header for path, header in WIKI_MONITORING_TRANSITIONS.items()
+    }
+
+
+def changed_paths(repository: Path, previous: str, candidate: str) -> list[str]:
     paths = []
-    for header, name in zip(entries[::2], entries[1::2]):
+    for header, name in _raw_changes(repository, previous, candidate):
         require(
             bool(
                 re.fullmatch(
@@ -155,6 +195,7 @@ def classify_services(
     include_retention_monitoring: bool = False,
     include_python_runner_pins: bool = False,
     include_staff_pilot_monitoring: bool = False,
+    wiki_monitoring_transition: bool = False,
 ) -> list[str]:
     """A strict source-only subset of update.sh's selective rebuild rules."""
     require(
@@ -166,8 +207,24 @@ def classify_services(
         ),
         "staff_monitoring_incompatible_capability",
     )
+    if wiki_monitoring_transition:
+        require(
+            include_deployment_tooling
+            and not (
+                preserve_bisq2_heap_repair
+                or include_retention_monitoring
+                or include_staff_pilot_monitoring
+                or include_python_runner_pins
+            )
+            and WIKI_MONITORING_TRANSITIONS.keys() <= set(paths)
+            and {"scripts/deploy_release.py", "scripts/lib/deployment_host.py"}
+            <= set(paths),
+            "wiki_monitoring_tooling_scope",
+        )
     selected = set()
     for path in paths:
+        if wiki_monitoring_transition and path in WIKI_MONITORING_TRANSITIONS:
+            continue
         if include_staff_pilot_monitoring and path in STAFF_PILOT_MONITORING_FILES:
             continue
         if include_python_runner_pins and path in PYTHON_RUNNER_FILES:
@@ -230,6 +287,10 @@ def classify_services(
     require(
         not include_staff_pilot_monitoring or "api" in selected,
         "staff_monitoring_requires_api",
+    )
+    require(
+        not wiki_monitoring_transition or "api" in selected,
+        "wiki_monitoring_requires_api",
     )
     return sorted(selected)
 
@@ -500,6 +561,14 @@ def prepare(args: argparse.Namespace) -> dict:
             include_retention_monitoring=monitoring,
             include_python_runner_pins=runner_pins,
             include_staff_pilot_monitoring=staff,
+            wiki_monitoring_transition=(
+                include_tooling
+                and not (preserve_heap or monitoring or staff or runner_pins)
+                and WIKI_MONITORING_TRANSITIONS.keys() <= set(paths)
+                and is_wiki_monitoring_transition(
+                    repository, args.previous, args.commit
+                )
+            ),
         ),
         "service_selection_mismatch",
     )
