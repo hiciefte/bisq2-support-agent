@@ -239,3 +239,180 @@ def test_weekly_wrapper_candidate_pin_matches_support_agent_source(modules):
         git(ROOT, "hash-object", planner.WIKI_UPDATE_WRAPPER).strip()
         == planner.WIKI_UPDATE_TRANSITION.split()[3]
     )
+
+
+@pytest.fixture
+def wiki_monitoring_source(repository, modules, monkeypatch):
+    """Provide real Git entries in every mode without requiring release history in CI."""
+    planner, _ = modules
+    root, _ = repository
+    pins = planner.WIKI_MONITORING_TRANSITIONS
+    fixture = "docker/prometheus/tests/wiki_update.test.yml"
+    validator = root / "scripts/validate-monitoring-config.sh"
+    validator.parent.mkdir()
+    validator.touch(mode=0o755)
+    previous = commit(root, {name: "old " + name for name in pins if name != fixture})
+    tools = ("scripts/deploy_release.py", "scripts/lib/deployment_host.py")
+    candidate = commit(
+        root,
+        {
+            **{name: "new " + name for name in pins},
+            **{name: "tooling\n" for name in tools},
+            "api/app/routes/alertmanager.py": "member_status = True\n",
+        },
+    )
+    fixture_pins = {}
+    for name in pins:
+        new = git(root, "rev-parse", candidate + ":" + name).strip()
+        if name == fixture:
+            fixture_pins[name] = b":000000 100644 " + b"0" * 40 + b" " + new + b" A"
+        else:
+            old = git(root, "rev-parse", previous + ":" + name).strip()
+            mode = (
+                b"100755"
+                if name == "scripts/validate-monitoring-config.sh"
+                else b"100644"
+            )
+            fixture_pins[name] = (
+                b":" + mode + b" " + mode + b" " + old + b" " + new + b" M"
+            )
+    monkeypatch.setattr(planner, "WIKI_MONITORING_TRANSITIONS", fixture_pins)
+    return root, previous, candidate
+
+
+def test_wiki_monitoring_v3_pins_and_host_revalidation(
+    wiki_monitoring_source, modules, monkeypatch, tmp_path
+):
+    planner, backend = modules
+    root, previous, candidate = wiki_monitoring_source
+    operation = tmp_path / "operation"
+    args = plan_args(root, previous, candidate, operation)
+    monkeypatch.setattr(
+        sys, "argv", ["deploy_release", *args, "--include-deployment-tooling"]
+    )
+    assert planner.main() == 0
+    plan = json.loads((operation / "plan.json").read_bytes())
+    assert plan["schema"] == "deployment-plan-v3" and plan["services"] == ["api"]
+    assert set(plan["tooling_sha256"]) == {
+        "scripts/deploy_release.py",
+        "scripts/lib/deployment_host.py",
+    }
+
+    install = tmp_path / "install"
+    git(root, "clone", "--quiet", str(root), str(install))
+    git(install, "checkout", "--quiet", previous)
+    host = backend.DeploymentHost.__new__(backend.DeploymentHost)
+    host.plan, host.install, host.candidate = plan, install, root
+    host._git = lambda path, *args: git(path, *args).decode().strip()
+    host.approval = {"tooling_sha256": dict(plan["tooling_sha256"])}
+    host._source()
+    assert host.wiki_monitoring_transition is True
+    git(install, "checkout", "--quiet", candidate)
+    host._source(published=True)
+    assert host.wiki_monitoring_transition is True
+
+    host.approval["tooling_sha256"]["scripts/lib/deployment_host.py"] = "0" * 64
+    host.wiki_monitoring_transition = False
+    with pytest.raises(backend.JournalError, match="approval_tooling"):
+        host._source(published=True)
+    assert host.wiki_monitoring_transition is False
+
+    # Substitute a new candidate with the same changed path list and approved
+    # tooling. Both readers must still reject the unreviewed rule bytes.
+    drift = commit(root, {"docker/prometheus/alert_rules.yml": "changed rule"})
+    git(install, "fetch", "--quiet", str(root), drift)
+    git(install, "checkout", "--quiet", previous)
+    host.plan["source"]["candidate_commit"] = drift
+    host.plan["source"]["candidate_tree"] = (
+        git(root, "rev-parse", drift + "^{tree}").decode().strip()
+    )
+    host.approval["tooling_sha256"] = dict(plan["tooling_sha256"])
+    with pytest.raises(backend.JournalError, match="unsupported_change_scope"):
+        host._source()
+    refused = tmp_path / "refused-operation"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "deploy_release",
+            *plan_args(root, previous, drift, refused),
+            "--include-deployment-tooling",
+        ],
+    )
+    assert planner.main() != 0
+    assert not refused.exists()
+
+
+@pytest.mark.parametrize(
+    "difference",
+    [
+        "before",
+        "after",
+        "missing_fixture",
+        "validator_mode",
+        "fixture_mode",
+        "extra_dashboard",
+    ],
+)
+def test_wiki_monitoring_drift_is_refused(wiki_monitoring_source, modules, difference):
+    planner, _ = modules
+    root, previous, candidate = wiki_monitoring_source
+    dashboard = "docker/grafana/dashboards/operational_health.json"
+    fixture = "docker/prometheus/tests/wiki_update.test.yml"
+    if difference == "before":
+        # Compare different starting bytes for the same final four files.
+        git(root, "checkout", "--quiet", previous)
+        previous = commit(root, {dashboard: "different old data"})
+    elif difference == "after":
+        candidate = commit(root, {dashboard: "extra modification"})
+    elif difference == "missing_fixture":
+        candidate = commit(root, {fixture: None})
+    elif difference == "extra_dashboard":
+        candidate = commit(root, {"docker/grafana/dashboards/extra.json": "{}"})
+    else:
+        path = root / (
+            fixture
+            if difference == "fixture_mode"
+            else "scripts/validate-monitoring-config.sh"
+        )
+        path.chmod(0o755 if difference == "fixture_mode" else 0o644)
+        candidate = commit(root, {})
+    exact = planner.is_wiki_monitoring_transition(root, previous, candidate)
+    assert exact is (difference == "extra_dashboard")
+    paths = planner.changed_paths(root, previous, candidate)
+    with pytest.raises(planner.JournalError, match="unsupported_change_scope"):
+        planner.classify_services(
+            paths, include_deployment_tooling=True, wiki_monitoring_transition=exact
+        )
+
+
+@pytest.mark.parametrize(
+    "options,remove",
+    [
+        ({}, None),
+        (
+            {"include_deployment_tooling": True, "include_retention_monitoring": True},
+            None,
+        ),
+        (
+            {
+                "include_deployment_tooling": True,
+                "include_staff_pilot_monitoring": True,
+            },
+            None,
+        ),
+        ({"include_deployment_tooling": True}, "scripts/lib/deployment_host.py"),
+        ({"include_deployment_tooling": True}, "api/app/routes/alertmanager.py"),
+    ],
+)
+def test_wiki_monitoring_requires_api_and_explicit_v3_tooling(
+    wiki_monitoring_source, modules, options, remove
+):
+    planner, _ = modules
+    root, previous, candidate = wiki_monitoring_source
+    paths = planner.changed_paths(root, previous, candidate)
+    if remove:
+        paths.remove(remove)
+        paths.append("web/app/page.tsx")
+    with pytest.raises(planner.JournalError, match="wiki_monitoring"):
+        planner.classify_services(paths, wiki_monitoring_transition=True, **options)

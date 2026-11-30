@@ -82,6 +82,15 @@ record with an identical `tooling_sha256` map; an ordinary v2 approval cannot
 authorize it. Review the complete tooling diff before granting that capability.
 Existing plans and attempted operations must never be upgraded in place.
 
+For the wiki alert correction, tooling-v3 also recognizes the exact reviewed
+Git transitions of the two public monitoring files, the rule test and its
+validator. The API and Matrix relay must run the new API image. At source
+publication the controller verifies the rules and dashboard bytes as read by
+their respective services. It restores public read access to these files if
+the private release umask produced mode 0600. It validates the Prometheus
+configuration, reloads it once, and checks for a newer successful reload.
+Grafana reads its provisioned dashboard on its normal polling interval.
+
 ### Preserve an already-applied Bisq2 heap repair
 
 The separate `--preserve-bisq2-heap-repair` option creates a
