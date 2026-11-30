@@ -1,0 +1,51 @@
+rule_files:
+  - ../alert_rules.yml
+evaluation_interval: 1h
+
+tests:
+  - name: Healthy API stays quiet despite an idle relay
+    interval: 1h
+    input_series:
+      - series: 'wiki_update_last_run_status{job="api"}'
+        values: '1+0x240'
+      - series: 'wiki_update_last_run_status{job="matrix-alert-relay"}'
+        values: '0+0x240'
+      - series: 'wiki_update_last_success_timestamp{job="api"}'
+        values: '0+3600x240'
+      - series: 'wiki_update_last_success_timestamp{job="matrix-alert-relay"}'
+        values: '0+0x240'
+    alert_rule_test:
+      - eval_time: 10d
+        alertname: WikiUpdateFailure
+        exp_alerts: []
+      - eval_time: 10d
+        alertname: WikiUpdateStale
+        exp_alerts: []
+  - name: Genuine API failure and overdue success still fire
+    interval: 1h
+    input_series:
+      - series: 'wiki_update_last_run_status{job="api"}'
+        values: '0+0x240'
+      - series: 'wiki_update_last_success_timestamp{job="api"}'
+        values: '0+0x240'
+    alert_rule_test:
+      - eval_time: 10d
+        alertname: WikiUpdateFailure
+        exp_alerts:
+          - exp_labels:
+              component: wiki
+              job: api
+              severity: warning
+            exp_annotations:
+              description: "Wiki synchronization process has failed. Documentation may be outdated."
+              summary: "Wiki update failed"
+      - eval_time: 10d
+        alertname: WikiUpdateStale
+        exp_alerts:
+          - exp_labels:
+              component: wiki
+              job: api
+              severity: warning
+            exp_annotations:
+              description: "Last successful update was 10d 0h 0m 0s ago."
+              summary: "Wiki update hasn't succeeded in 8 days"

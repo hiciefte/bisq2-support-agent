@@ -119,7 +119,7 @@ groups:
       # ========================================
 
       - alert: WikiUpdateFailure
-        expr: wiki_update_last_run_status == 0
+        expr: wiki_update_last_run_status{job="api"} == 0
         for: 1h
         labels:
           severity: warning
@@ -129,7 +129,7 @@ groups:
           description: "Wiki synchronization process has failed. Documentation may be outdated."
 
       - alert: WikiUpdateStale
-        expr: (time() - wiki_update_last_success_timestamp) > 691200  # 8 days
+        expr: (time() - wiki_update_last_success_timestamp{job="api"}) > 691200  # 8 days
         for: 1d
         labels:
           severity: warning
