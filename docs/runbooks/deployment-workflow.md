@@ -281,7 +281,8 @@ The supported sequence is:
 
 1. Verify the exact source, quality gate, fresh identities and preserved state;
    build immutable images while current services remain available.
-2. Pause the same scheduler only if this operation owns that change. Capture an
+2. For an expected monitoring interruption, see [planned release pauses](scheduler-heartbeat.md#planned-release-pauses).
+   Pause the same scheduler only if this operation owns that change. Capture an
    encrypted prechange backup, promptly resume its writers and verify API routing,
    then transfer ciphertext and verify a full isolated restore before switching
    services.

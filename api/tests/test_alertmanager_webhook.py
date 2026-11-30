@@ -145,8 +145,7 @@ class TestFormatAlertMessage:
         alert = Alert(**sample_alert_payload["alerts"][0])
         message = format_alert_message(alert, "firing")
 
-        assert "🔥" in message
-        assert "WARNING" in message
+        assert message.startswith("🔥 FIRING **WARNING**: TestAlert (api)\n")
         assert "TestAlert" in message
         assert "Test alert from unit test" in message
 
@@ -157,9 +156,18 @@ class TestFormatAlertMessage:
         alert = Alert(**sample_resolved_payload["alerts"][0])
         message = format_alert_message(alert, "resolved")
 
-        assert "✅" in message
-        assert "WARNING" in message
+        assert message.startswith("✅ RESOLVED **WARNING**: TestAlert\n")
         assert "TestAlert" in message
+
+    def test_unrecognized_member_status_is_not_marked_resolved(
+        self, sample_alert_payload
+    ):
+        from app.routes.alertmanager import Alert, format_alert_message
+
+        alert = Alert(**{**sample_alert_payload["alerts"][0], "status": "unexpected"})
+        message = format_alert_message(alert, alert.status)
+
+        assert message.startswith("❔ UNKNOWN **WARNING**: TestAlert (api)\n")
 
     def test_format_alert_message_critical_severity(self):
         """Test formatting of critical severity alert."""
@@ -243,10 +251,10 @@ class TestAlertsEndpoint:
         # Verify send_alert_message was called
         mock_matrix_service.send_alert_message.assert_called_once()
 
-    def test_receive_alerts_multiple_alerts(
+    def test_receive_alerts_mixed_status_group(
         self, alertmanager_app, mock_matrix_service
     ):
-        """Test processing multiple alerts in one payload."""
+        """A firing group can contain a resolved member. Each keeps its own status."""
         alertmanager_app.state.matrix_alert_service = mock_matrix_service
 
         payload = {
@@ -259,7 +267,7 @@ class TestAlertsEndpoint:
                     "annotations": {"summary": "First alert"},
                 },
                 {
-                    "status": "firing",
+                    "status": "resolved",
                     "labels": {"alertname": "Alert2", "severity": "critical"},
                     "annotations": {"summary": "Second alert"},
                 },
@@ -276,8 +284,9 @@ class TestAlertsEndpoint:
         assert data["alerts_processed"] == 2
         assert mock_matrix_service.send_alert_message.call_count == 1
         batched_message = mock_matrix_service.send_alert_message.await_args.args[0]
-        assert "Alert1" in batched_message
-        assert "Alert2" in batched_message
+        first, second = batched_message.split("\n\n---\n\n")
+        assert first == "🔥 FIRING **WARNING**: Alert1\nFirst alert"
+        assert second == "✅ RESOLVED **CRITICAL**: Alert2\nSecond alert"
 
     def test_receive_alerts_no_matrix_service(
         self, alertmanager_app, sample_alert_payload

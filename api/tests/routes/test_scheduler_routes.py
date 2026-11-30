@@ -415,3 +415,52 @@ def test_sync_error_payload_is_not_reported_as_success(
 
     assert response.status_code == 500
     assert private_detail not in response.text
+
+
+@pytest.mark.parametrize("rebuild_ok", [True, False])
+def test_wiki_task_metrics_cover_cache_and_index(
+    scheduler_client, monkeypatch, test_settings, rebuild_ok
+):
+    from app.metrics import task_metrics
+    from app.services import published_wiki
+    from prometheus_client import Gauge
+
+    status = Gauge("test_wiki_status", "status", registry=None)
+    pages = Gauge("test_wiki_pages", "pages", registry=None)
+    stamp = Gauge("test_wiki_success_timestamp", "stamp", registry=None)
+    stamp.set(123)
+    pages.set(9)
+    writes = []
+
+    def persist():
+        writes.append(
+            (
+                status.collect()[0].samples[0].value,
+                pages.collect()[0].samples[0].value,
+                stamp.collect()[0].samples[0].value,
+            )
+        )
+
+    monkeypatch.setattr(task_metrics, "WIKI_UPDATE_LAST_RUN_STATUS", status)
+    monkeypatch.setattr(task_metrics, "WIKI_UPDATE_PAGES_PROCESSED", pages)
+    monkeypatch.setattr(task_metrics, "WIKI_UPDATE_LAST_SUCCESS_TIMESTAMP", stamp)
+    monkeypatch.setattr(task_metrics, "_persist_wiki_metrics", persist)
+    monkeypatch.setattr(scheduler, "get_settings", lambda: test_settings)
+    monkeypatch.setattr(published_wiki, "refresh_published_wiki", lambda directory: 12)
+
+    async def rebuild(**kwargs):
+        assert writes == [], "Download alone does not complete the scheduled job"
+        return rebuild_ok
+
+    scheduler_client.app.state.rag_service.rebuild_live_index = rebuild
+    response = scheduler_client.post(
+        "/internal/scheduler/update-wiki", headers=_scheduler_headers()
+    )
+    assert len(writes) == 1
+    if rebuild_ok:
+        assert response.status_code == 200
+        assert writes[0][:2] == (1, 12)
+        assert writes[0][2] > 123
+    else:
+        assert response.status_code == 500
+        assert writes == [(0, 9, 123)]

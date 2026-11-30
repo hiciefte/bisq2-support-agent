@@ -111,13 +111,14 @@ def format_alert_message(alert: Alert, status: str) -> str:
 
     Args:
         alert: The alert to format
-        status: Overall status from the payload ("firing" or "resolved")
+        status: Status of this alert ("firing" or "resolved")
 
     Returns:
-        Formatted message string with emoji, severity, name, and details
+        Formatted message string with status, severity, name, and details
     """
-    # Emoji based on status
-    emoji = "🔥" if status == "firing" else "✅"
+    status_label = {"firing": "🔥 FIRING", "resolved": "✅ RESOLVED"}.get(
+        status, "❔ UNKNOWN"
+    )
 
     # Extract key fields with defaults
     severity = alert.labels.get("severity", "unknown").upper()
@@ -127,7 +128,7 @@ def format_alert_message(alert: Alert, status: str) -> str:
     component = alert.labels.get("component", "")
 
     # Build message
-    lines = [f"{emoji} **{severity}**: {alertname}"]
+    lines = [f"{status_label} **{severity}**: {alertname}"]
 
     if component:
         lines[0] += f" ({component})"
@@ -231,7 +232,7 @@ async def receive_alerts(
     # Deliver the group as one Matrix event so a later per-alert failure cannot
     # cause already-delivered alerts in the same group to be duplicated.
     message = "\n\n---\n\n".join(
-        format_alert_message(alert, payload.status) for alert in payload.alerts
+        format_alert_message(alert, alert.status) for alert in payload.alerts
     )
     try:
         sent = await matrix_service.send_alert_message(message)
