@@ -53,6 +53,8 @@ def _compile_negation_pattern(version_pattern: str) -> "re.Pattern[str]":
     )
 
 
+_BISQ_EASY_MENTION_PATTERN = r"\bbisq[ -]easy\b"
+_BISQ_EASY_NEGATION_RE = _compile_negation_pattern(_BISQ_EASY_MENTION_PATTERN)
 _MUSIG_NEGATION_RE = _compile_negation_pattern(r"\bmusig\b")
 _BISQ1_NEGATION_RE = _compile_negation_pattern(_BISQ1_MENTION_PATTERN)
 _BISQ2_NEGATION_RE = _compile_negation_pattern(_BISQ2_MENTION_PATTERN)
@@ -485,6 +487,12 @@ class ProtocolDetector:
     def explicitly_mentions_musig(text: str) -> bool:
         """Select MuSig evidence when the user explicitly names this protocol."""
         return bool(re.search(r"\bmusig\b", _MUSIG_NEGATION_RE.sub(" ", text.lower())))
+
+    @staticmethod
+    def explicitly_mentions_bisq_easy(text: str) -> bool:
+        """Distinguish a request for Bisq Easy from an explicit exclusion."""
+        positive_text = _BISQ_EASY_NEGATION_RE.sub(" ", text.lower())
+        return bool(re.search(_BISQ_EASY_MENTION_PATTERN, positive_text))
 
     def _check_explicit_mentions(self, text: str) -> Optional[Tuple[str, float]]:
         """Check for explicit version mentions."""

@@ -69,12 +69,20 @@ def test_musig_limits_do_not_enter_bisq_easy_search(
 
 @pytest.mark.parametrize("with_scores", [False, True])
 @pytest.mark.parametrize("fail_filtered", [False, True])
+@pytest.mark.parametrize(
+    "query",
+    [
+        "What are MuSig trade limits in Bisq 2?",
+        "I use MuSig, not Bisq Easy. Which limits apply?",
+        "I use MuSig; I don't use Bisq-Easy. Which limits apply?",
+    ],
+)
 def test_explicit_musig_request_reaches_its_article(
-    documents, with_scores, fail_filtered
+    documents, query, with_scores, fail_filtered
 ):
     docs, context = run_query(
         documents,
-        "What are MuSig trade limits in Bisq 2?",
+        query,
         with_scores,
         fail_filtered=fail_filtered,
     )

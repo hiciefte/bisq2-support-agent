@@ -82,7 +82,7 @@ def _musig_scopes(query: str) -> tuple[str, ...]:
         return ()
     text = ProtocolDetector.product_detection_text(query)
     scopes = ["musig"]
-    if re.search(r"\bbisq[ -]easy\b", text):
+    if ProtocolDetector.explicitly_mentions_bisq_easy(text):
         scopes.append("bisq_easy")
     if _BISQ1_VERSION_RE.search(text):
         scopes.append("multisig_v1")
