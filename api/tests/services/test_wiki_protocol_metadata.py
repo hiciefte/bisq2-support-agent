@@ -167,3 +167,56 @@ def test_reviewed_general_guard_preserves_other_protocol_labeling(
     )
     context = DocumentRetriever(Mock()).format_documents([document])
     assert context.startswith(f"[{label}] [{source_type.upper()}] {title}\n")
+
+
+def test_published_mixed_product_scope_survives_import_and_chunking(
+    tmp_path, monkeypatch
+):
+    from app.services import published_wiki
+    from app.services.rag.document_processor import DocumentProcessor
+    from app.services.rag.document_retriever import DocumentRetriever
+
+    route = "/wiki/reputation/"
+    url = "https://bisq.wiki" + route
+    index = {
+        "version": 1,
+        "pages": {route: {"title": "Reputation"}},
+        "routes": {"wiki/reputation": 0},
+    }
+    page = f"""<link rel="canonical" href="{url}"><main><h1>Reputation</h1>
+    <span hidden data-pagefind-filter="product:Bisq 1"></span>
+    <span hidden data-pagefind-filter="product:Bisq 2"></span>
+    <div class="wiki-recovered-article"><p>Bisq 1 multisig.</p>
+    <p>Bisq Easy reputation.</p></div></main>"""
+    responses = {published_wiki.INDEX_URL: json.dumps(index), url: page}
+    monkeypatch.setattr(
+        published_wiki, "_fetch", lambda url: (responses[url].encode(), "build")
+    )
+    published_wiki.refresh_published_wiki(tmp_path)
+    (doc,) = WikiService().load_wiki_data(str(tmp_path))
+    chunks = DocumentProcessor(chunk_size=24, chunk_overlap=0).split_documents([doc])
+    assert len(chunks) >= 2
+    for chunk in chunks:
+        assert chunk.metadata["protocol"] == "all"
+        assert (
+            DocumentRetriever(None)
+            .format_documents([chunk])
+            .startswith("[General] [WIKI] Reputation\n")
+        )
+
+
+def test_unlabelled_article_classifies_visible_prose_with_boundaries(monkeypatch):
+    from app.services import published_wiki
+
+    path = "/wiki/sepa/"
+    url = "https://bisq.wiki" + path
+    html = f"""<link rel="canonical" href="{url}"><main><h1>SEPA</h1>
+    <div class="wiki-recovered-article"><p>1. Open the account tab on Bisq</p>
+    <p>2. Choose the account.</p><span hidden>Bisq Easy</span>
+    <a href="../bisq2/">Related page</a><p>https://example.com/bisq2</p>
+    <p>Available for multisig.</p></div></main>"""
+    monkeypatch.setattr(published_wiki, "_fetch", lambda _: (html.encode(), "build"))
+    record = published_wiki._article((path, "SEPA"), published="build")
+    assert record["category"] == "bisq1"
+    assert "https://bisq.wiki/wiki/bisq2/" in record["content"]
+    assert "Bisq Easy" not in record["content"]

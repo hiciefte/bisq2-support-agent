@@ -8,14 +8,27 @@ def reviewed_wiki_category(title: str) -> Optional[str]:
     normalized_title = " ".join(title.replace("_", " ").lower().split())
     # The recovered introduction discusses both classic v1 and Bisq Easy.
     # This is a source-scope label, not a review of its current instructions.
-    if normalized_title == "introduction":
+    # Trading BSQ dates the separate BSQ swap protocol to Bisq v1.8.0.
+    # Neither the Bisq Easy nor the multisig protocol label describes it.
+    if normalized_title in {"introduction", "bsq swaps"}:
         return "general"
     # This article describes the legacy multisig wallet/deposit requirements.
     # Its Bisq Easy paragraph recommends a way to acquire the initial bitcoin;
     # it does not make those requirements applicable to Bisq Easy.
-    if normalized_title == "funding your wallet":
+    # Data directory states that its file layout describes Bisq v1. The
+    # accompanying Bisq 2 comparison qualifies the legacy paths.
+    if normalized_title in {"funding your wallet", "data directory"}:
         return "bisq1"
     return None
+
+
+def wiki_protocol(title: str, category: str) -> str:
+    """Translate a source's product category into its reviewed retrieval protocol."""
+    # This guide covers MuSig's account-age and chargeback limits exclusively.
+    # The site's Bisq 2 product tag also covers Bisq Easy, a different protocol.
+    if title.casefold().strip() == "musig-tradelimits":
+        return "musig"
+    return {"bisq2": "bisq_easy", "bisq1": "multisig_v1"}.get(category, "all")
 
 
 def classify_wiki_content(title: str, content: str, rendered_content: str = "") -> str:
@@ -30,7 +43,6 @@ def classify_wiki_content(title: str, content: str, rendered_content: str = "") 
     bisq2_titles = [
         "bisq 2",
         "bisq easy",
-        "bsq swaps",
         "bisq 2 roles",
         "automatic backup script",
     ]

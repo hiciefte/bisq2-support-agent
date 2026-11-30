@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import re
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
@@ -54,21 +55,14 @@ def _inventory() -> tuple[dict[str, str], str]:
     return pages, published
 
 
-def _text(node: Tag, url: str) -> str:
-    """Keep inline text together, with boundaries for procedures, tables and code."""
+def _text(node: Tag, url: str) -> tuple[str, str]:
+    """Return visible text for classification and text with link destinations for retrieval."""
     for tag in node.select(
         "script, style, svg, [hidden], .sl-anchor-link, .sr-only, button"
     ):
         tag.decompose()
     for image in node.select("img"):
         image.replace_with(NavigableString(str(image.get("alt") or "")))
-    for link in node.select("a[href]"):
-        href = urljoin(url, str(link["href"]))
-        if (
-            href.startswith(("https://", "http://"))
-            and link.get_text(strip=True) != href
-        ):
-            link.append(f" ({href})")
     for heading in node.select("h1,h2,h3,h4,h5,h6"):
         heading.insert(0, "#" * int(heading.name[1]) + " ")
     for group in node.select("ol, ul"):
@@ -84,7 +78,15 @@ def _text(node: Tag, url: str) -> str:
     ):
         element.insert_before("\n")
         element.insert_after("\n")
-    return node.get_text().strip()
+    visible = node.get_text().strip()
+    for link in node.select("a[href]"):
+        href = urljoin(url, str(link["href"]))
+        if (
+            href.startswith(("https://", "http://"))
+            and link.get_text(strip=True) != href
+        ):
+            link.append(f" ({href})")
+    return visible, node.get_text().strip()
 
 
 def _article(page: tuple[str, str], *, published: str) -> dict:
@@ -108,8 +110,7 @@ def _article(page: tuple[str, str], *, published: str) -> dict:
     ):
         raise ValueError(f"Documentation page does not match its index entry: {url}")
     body = bodies[0]
-    body_text = body.get_text(" ", strip=True)
-    content = _text(body, url)
+    visible, content = _text(body, url)
     if not content:
         raise ValueError(f"Empty documentation article: {url}")
 
@@ -117,14 +118,16 @@ def _article(page: tuple[str, str], *, published: str) -> dict:
         tag["data-pagefind-filter"]
         for tag in soup.select('main [data-pagefind-filter^="product:"]')
     }
+    mixed_products = {"product:Bisq 1", "product:Bisq 2"} <= products
     if products == {"product:Bisq 1"}:
         category = "bisq1"
     elif products == {"product:Bisq 2"}:
         category = "bisq2"
-    elif {"product:Bisq 1", "product:Bisq 2"} <= products:
+    elif mixed_products:
         category = "general"
     else:
-        category = classify_wiki_content(title, body_text)
+        # Bare URLs can contain product names unrelated to the surrounding prose.
+        category = classify_wiki_content(title, re.sub(r"https?://\S+", "", visible))
     record: dict[str, Any] = {
         "title": title,
         "content": content,
@@ -133,8 +136,10 @@ def _article(page: tuple[str, str], *, published: str) -> dict:
         "publication_modified": published,
         "published_html_sha256": hashlib.sha256(html).hexdigest(),
     }
+    if mixed_products:
+        record["wiki_product_scope"] = "mixed"
     notes = [
-        _text(note, url)
+        _text(note, url)[1]
         for note in soup.select(
             "main .additional-source-notice, main .before-you-start, main .about-check"
         )

@@ -43,7 +43,8 @@ async def test_live_index_rebuild_keeps_event_loop_responsive() -> None:
 
     outgoing_retriever.close.side_effect = assert_new_state_is_live_before_close
 
-    def blocking_build(*, force_rebuild: bool):
+    def blocking_build(*, force_rebuild: bool, expected_wiki_pages: int | None):
+        assert expected_wiki_pages is None
         assert force_rebuild is True
         build_started.set()
         release_build.wait(timeout=1)
@@ -336,3 +337,17 @@ async def test_executor_submission_failure_releases_retriever_lease(
 
     assert id(retriever) not in service._retriever_lease_counts
     assert service._retriever_idle_events[id(retriever)].is_set()
+
+
+def test_scheduled_rebuild_aborts_before_embedding_incomplete_wiki():
+    service = MagicMock(spec=SimplifiedRAGService)
+    service.wiki_service = MagicMock()
+    service.wiki_service.load_wiki_data.return_value = []
+    service.faq_service = MagicMock()
+    service.faq_service.load_faq_data.return_value = [object()]
+    service.index_manager = MagicMock()
+    with pytest.raises(RuntimeError, match="imported 3 pages but loaded 0"):
+        SimplifiedRAGService._build_live_index(
+            service, force_rebuild=True, expected_wiki_pages=3
+        )
+    service.index_manager.rebuild_index.assert_not_called()

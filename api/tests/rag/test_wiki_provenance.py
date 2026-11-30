@@ -423,3 +423,35 @@ def test_context_retains_distinct_checks_for_one_article(monkeypatch):
     for notice in notices:
         assert context.count(notice["body"]) == 1
         assert f"[{notice['id']}] applies to this chunk" in context
+
+
+@pytest.mark.parametrize("change", ["same", "body", "url", "date", "status"])
+def test_published_check_supersedes_only_matching_packaged_prose(change):
+    """Keep the site's qualification and extra sources; preserve any separate local check."""
+    meta = {"type": "wiki", "title": "SEPA", "documentation_path": "/wiki/sepa-p551/"}
+    (review,) = wiki_source_provenance(meta)["source_notices"]
+    body = review["body"]
+    sources = [source["url"] for source in review["sources"]]
+    note = "\n\n".join(
+        [
+            review["title"] + " Checked against pinned source",
+            body,
+            "Checked 8 Nov 2026",
+            *(f"- Evidence ({url})" for url in sources),
+            "- Additional published evidence (https://example.org/source)",
+        ]
+    )
+    if change == "body":
+        note = note.replace(body, "With a separate qualification: " + body)
+    elif change == "url":
+        note = note.replace(sources[0] + ")", sources[0] + "-other)")
+    elif change == "date":
+        note = note.replace("8 Nov 2026", "9 Nov 2026")
+    elif change == "status":
+        note = note.replace("Checked against pinned source", "Needs maintainer review")
+    meta["publication_notes"] = [note]
+    context = wiki_context_notice(meta)
+    assert note in context
+    assert review["id"] in context
+    assert context.count(body) == (1 if change == "same" else 2)
+    assert wiki_source_provenance(meta)["source_notices"] == [review]

@@ -11,7 +11,7 @@ import os
 import re
 from typing import TYPE_CHECKING, Dict, List
 
-from app.services.wiki_metadata import reviewed_wiki_category
+from app.services.wiki_metadata import reviewed_wiki_category, wiki_protocol
 from app.services.wiki_provenance import wiki_source_provenance
 from app.utils.wiki_url_generator import documentation_url
 from langchain_core.documents import Document
@@ -93,18 +93,8 @@ class WikiService:
                         if section_match:
                             section = section_match.group(1).strip()
 
-                    # Create a Document object with enhanced metadata
-                    # Map wiki category to protocol field:
-                    # - bisq2 → bisq_easy (Bisq Easy protocol)
-                    # - bisq1 → multisig_v1 (Bisq 1 multisig protocol)
-                    # - general/other → all (applies to all protocols)
                     category = (
                         reviewed_wiki_category(entry["title"]) or entry["category"]
-                    )
-                    protocol = (
-                        "bisq_easy"
-                        if category == "bisq2"
-                        else ("multisig_v1" if category == "bisq1" else "all")
                     )
                     doc = Document(
                         page_content=content,
@@ -115,7 +105,7 @@ class WikiService:
                             "type": "wiki",
                             "section": section,
                             "source_weight": self.source_weights.get("wiki", 1.0),
-                            "protocol": protocol,
+                            "protocol": wiki_protocol(entry["title"], category),
                         },
                     )
                     doc.metadata.update(
