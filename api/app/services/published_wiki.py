@@ -19,11 +19,15 @@ from bs4 import BeautifulSoup, NavigableString, Tag
 INDEX_URL = "https://bisq.wiki/saved-wiki-links.json"
 
 
-def _fetch(url: str) -> tuple[bytes, str]:
+def _fetch(client: httpx.Client, url: str) -> tuple[bytes, str]:
     """Read one public document. Only the fixed index and validated article routes enter here."""
-    with httpx.stream(
-        "GET", url, timeout=httpx.Timeout(30, connect=5), follow_redirects=False
-    ) as response:
+    request = client.build_request("GET", url)
+    try:
+        response = client.send(request, stream=True)
+    except (httpx.ConnectError, httpx.ConnectTimeout):
+        # A connect failure precedes the GET response. Retry this public read once.
+        response = client.send(request, stream=True)
+    try:
         response.raise_for_status()
         if response.status_code != 200:
             raise ValueError(f"Unexpected HTTP {response.status_code} for {url}")
@@ -33,10 +37,12 @@ def _fetch(url: str) -> tuple[bytes, str]:
             if len(data) > 8 * 1024 * 1024:
                 raise ValueError(f"Documentation response too large: {url}")
         return bytes(data), response.headers["Last-Modified"]
+    finally:
+        response.close()
 
 
-def _inventory() -> tuple[dict[str, str], str]:
-    body, published = _fetch(INDEX_URL)
+def _inventory(client: httpx.Client) -> tuple[dict[str, str], str]:
+    body, published = _fetch(client, INDEX_URL)
     index = json.loads(body)
     if index["version"] != 1:
         raise ValueError("Unsupported documentation index version")
@@ -89,12 +95,12 @@ def _text(node: Tag, url: str) -> tuple[str, str]:
     return visible, node.get_text().strip()
 
 
-def _article(page: tuple[str, str], *, published: str) -> dict:
+def _article(page: tuple[str, str], *, client: httpx.Client, published: str) -> dict:
     path, title = page
     url = documentation_url(path)
     if not url:
         raise ValueError(f"Invalid documentation route: {path}")
-    html, modified = _fetch(url)
+    html, modified = _fetch(client, url)
     if modified != published:
         raise ValueError(f"Documentation build changed during import: {url}")
     soup = BeautifulSoup(html.decode("utf-8"), "html.parser")
@@ -163,20 +169,26 @@ def refresh_published_wiki(wiki_dir: Path) -> int:
     wiki_dir.mkdir(parents=True, exist_ok=True)
     destination = str(wiki_dir / "processed_wiki.jsonl")
     preimage = capture_wiki_preimage(destination)
-    pages, published = _inventory()
-    with tempfile.NamedTemporaryFile(
-        dir=wiki_dir, delete=False, mode="w", encoding="utf-8"
-    ) as staged:
-        try:
-            with ThreadPoolExecutor(max_workers=4) as pool:
-                for record in pool.map(
-                    partial(_article, published=published), sorted(pages.items())
-                ):
-                    staged.write(json.dumps(record, ensure_ascii=False) + "\n")
-            staged.close()
-            if _inventory() != (pages, published):
-                raise ValueError("Documentation inventory changed during import")
-            replace_wiki_file(staged.name, destination, expected_preimage=preimage)
-        finally:
-            Path(staged.name).unlink(missing_ok=True)
+    # Share one bounded-lifetime connection pool between the inventory and the
+    # four article workers. HTTPX retains its normal system proxy/TLS settings.
+    with httpx.Client(
+        timeout=httpx.Timeout(30, connect=5), follow_redirects=False
+    ) as client:
+        pages, published = _inventory(client)
+        with tempfile.NamedTemporaryFile(
+            dir=wiki_dir, delete=False, mode="w", encoding="utf-8"
+        ) as staged:
+            try:
+                with ThreadPoolExecutor(max_workers=4) as pool:
+                    for record in pool.map(
+                        partial(_article, client=client, published=published),
+                        sorted(pages.items()),
+                    ):
+                        staged.write(json.dumps(record, ensure_ascii=False) + "\n")
+                staged.close()
+                if _inventory(client) != (pages, published):
+                    raise ValueError("Documentation inventory changed during import")
+                replace_wiki_file(staged.name, destination, expected_preimage=preimage)
+            finally:
+                Path(staged.name).unlink(missing_ok=True)
     return len(pages)

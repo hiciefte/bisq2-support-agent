@@ -39,7 +39,9 @@ def inventory(paths):
 async def test_scheduled_import_reaches_wiki_loader(tmp_path, monkeypatch):
     settings = SimpleNamespace(WIKI_DIR_PATH=str(tmp_path / "wiki"))
     responses = {published_wiki.INDEX_URL: inventory([ROUTE]), URL: HTML.encode()}
-    monkeypatch.setattr(published_wiki, "_fetch", lambda url: (responses[url], BUILD))
+    monkeypatch.setattr(
+        published_wiki, "_fetch", lambda client, url: (responses[url], BUILD)
+    )
     monkeypatch.setattr(update_wiki, "get_settings", lambda: settings)
     assert await update_wiki.main() == {"pages_processed": 1}
     (doc,) = WikiService(settings).load_wiki_data()
@@ -68,7 +70,7 @@ def test_failed_import_preserves_cache(tmp_path, monkeypatch, problem):
     target.write_bytes(b"existing snapshot\n")
     calls = 0
 
-    def fetch(url):
+    def fetch(client, url):
         nonlocal calls
         if url == published_wiki.INDEX_URL:
             calls += 1

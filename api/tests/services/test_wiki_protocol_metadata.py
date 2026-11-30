@@ -2,6 +2,7 @@
 
 import json
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 from app.scripts.process_wiki_dump import WikiDumpProcessor
@@ -190,7 +191,7 @@ def test_published_mixed_product_scope_survives_import_and_chunking(
     <p>Bisq Easy reputation.</p></div></main>"""
     responses = {published_wiki.INDEX_URL: json.dumps(index), url: page}
     monkeypatch.setattr(
-        published_wiki, "_fetch", lambda url: (responses[url].encode(), "build")
+        published_wiki, "_fetch", lambda client, url: (responses[url].encode(), "build")
     )
     published_wiki.refresh_published_wiki(tmp_path)
     (doc,) = WikiService().load_wiki_data(str(tmp_path))
@@ -215,8 +216,10 @@ def test_unlabelled_article_classifies_visible_prose_with_boundaries(monkeypatch
     <p>2. Choose the account.</p><span hidden>Bisq Easy</span>
     <a href="../bisq2/">Related page</a><p>https://example.com/bisq2</p>
     <p>Available for multisig.</p></div></main>"""
-    monkeypatch.setattr(published_wiki, "_fetch", lambda _: (html.encode(), "build"))
-    record = published_wiki._article((path, "SEPA"), published="build")
+    monkeypatch.setattr(
+        published_wiki, "_fetch", lambda client, url: (html.encode(), "build")
+    )
+    record = published_wiki._article((path, "SEPA"), client=Mock(), published="build")
     assert record["category"] == "bisq1"
     assert "https://bisq.wiki/wiki/bisq2/" in record["content"]
     assert "Bisq Easy" not in record["content"]
