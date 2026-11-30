@@ -21,7 +21,8 @@ docker run --rm \
     --entrypoint promtool \
     --volume "$PROMETHEUS_CONFIG_DIR:/etc/prometheus:ro" \
     prom/prometheus:v3.9.1 \
-    test rules /etc/prometheus/tests/privacy_retention.test.yml
+    test rules /etc/prometheus/tests/privacy_retention.test.yml \
+       /etc/prometheus/tests/wiki_update.test.yml
 
 docker run --rm \
     --volume "$PROMETHEUS_CONFIG_DIR/blackbox.yml:/etc/blackbox_exporter/config.yml:ro" \

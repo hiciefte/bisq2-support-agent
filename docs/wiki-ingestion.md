@@ -22,6 +22,11 @@ After a successful import, the scheduler requests the live RAG rebuild. If that
 rebuild fails, the endpoint reports failure and the newly published cache
 remains available for retry.
 
+The API records the weekly job as successful after the live index rebuild
+completes. A failed rebuild records a failure and preserves the timestamp of
+the last successful job. Wiki alerts and dashboard panels read the API job
+series. The standalone cache import reports the number of articles it loaded.
+
 Each record includes the canonical route, published HTML digest, inventory
 Last-Modified header and original revision label when available. Published
 historical warnings and migration checks accompany retrieved chunks as separate
