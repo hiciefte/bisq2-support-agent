@@ -68,7 +68,7 @@ from app.utils.instrumentation import (
     track_tokens_and_cost,
     update_error_rate,
 )
-from app.utils.wiki_url_generator import generate_wiki_url
+from app.utils.wiki_url_generator import documentation_url, generate_wiki_url
 from fastapi import Request
 
 # Core LangChain imports
@@ -763,12 +763,18 @@ class SimplifiedRAGService:
         self._sync_language_handler()
         return self.language_handler.extract_prior_language_from_history(chat_history)
 
-    def _build_live_index(self, *, force_rebuild: bool) -> Optional[tuple[Any, Any]]:
+    def _build_live_index(
+        self, *, force_rebuild: bool, expected_wiki_pages: int | None = None
+    ) -> Optional[tuple[Any, Any]]:
         """Build the next Qdrant index and retriever without replacing live state."""
         logger.info("Loading documents for live Qdrant rebuild...")
         self._refresh_source_weights_for_rebuild()
 
         wiki_docs = self.wiki_service.load_wiki_data() if self.wiki_service else []
+        if expected_wiki_pages is not None and len(wiki_docs) != expected_wiki_pages:
+            raise RuntimeError(
+                f"Wiki refresh imported {expected_wiki_pages} pages but loaded {len(wiki_docs)}"
+            )
         if not self.wiki_service:
             logger.warning("WikiService not provided, skipping wiki data loading")
 
@@ -805,7 +811,9 @@ class SimplifiedRAGService:
         retriever = self._create_qdrant_retriever(embeddings)
         return embeddings, retriever
 
-    async def rebuild_live_index(self, force_rebuild: bool = True) -> bool:
+    async def rebuild_live_index(
+        self, force_rebuild: bool = True, *, expected_wiki_pages: int | None = None
+    ) -> bool:
         """Rebuild Qdrant off the public event loop and atomically refresh reads."""
         async with self._setup_lock:
             try:
@@ -813,6 +821,7 @@ class SimplifiedRAGService:
                     rebuilt = await asyncio.to_thread(
                         self._build_live_index,
                         force_rebuild=force_rebuild,
+                        expected_wiki_pages=expected_wiki_pages,
                     )
                 if rebuilt is None:
                     return False
@@ -1851,9 +1860,13 @@ class SimplifiedRAGService:
                 if doc.metadata.get("type") == "wiki":
                     # Generate wiki URL for wiki sources
                     canonical_url = canonical_url_for_metadata(doc.metadata)
-                    wiki_url = canonical_url or generate_wiki_url(
-                        title=title,
-                        section=section,
+                    wiki_url = (
+                        canonical_url
+                        or documentation_url(doc.metadata.get("documentation_path"))
+                        or generate_wiki_url(
+                            title=title,
+                            section=section,
+                        )
                     )
 
                     sources.append(

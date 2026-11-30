@@ -24,6 +24,8 @@ from app.services.rag.interfaces import (
     RetrieverProtocol,
 )
 from app.services.rag.protocol_detector import ProtocolDetector
+from app.services.wiki_metadata import reviewed_wiki_category
+from app.services.wiki_provenance import wiki_context_notice
 from langchain_core.documents import Document
 
 logger = logging.getLogger(__name__)
@@ -31,6 +33,7 @@ logger = logging.getLogger(__name__)
 
 # Type alias for document with similarity score
 DocumentWithScore = Tuple[Document, float]
+_DEFAULT_PROTOCOL_SCOPES = ("all", "multisig_v1", "bisq_easy")
 _BISQ1_VERSION_RE = re.compile(r"\bbisq\s*1\b|\bbisq1\b")
 _BISQ2_VERSION_RE = re.compile(r"\bbisq\s*2\b|\bbisq2\b")
 _COMPARISON_TOKEN_RE = re.compile(
@@ -71,6 +74,19 @@ def is_bisq_version_comparison_query(query: str) -> bool:
             or _GROUPED_VERSIONS_RE.search(query_lower)
         )
     )
+
+
+def _musig_scopes(query: str) -> tuple[str, ...]:
+    """Include other protocols alongside MuSig only when the question names them."""
+    if not ProtocolDetector.explicitly_mentions_musig(query):
+        return ()
+    text = ProtocolDetector.product_detection_text(query)
+    scopes = ["musig"]
+    if ProtocolDetector.explicitly_mentions_bisq_easy(text):
+        scopes.append("bisq_easy")
+    if _BISQ1_VERSION_RE.search(text):
+        scopes.append("multisig_v1")
+    return (*scopes, "all")
 
 
 def _classify_query_protocol(
@@ -345,9 +361,13 @@ class DocumentRetriever:
         return selected
 
     def _retrieve_across_protocols(
-        self, query: str, *, with_scores: bool
+        self,
+        query: str,
+        *,
+        with_scores: bool,
+        protocols: tuple[str, ...],
     ) -> List[RetrievedDocument]:
-        """Interleave unknown-product evidence without inferring the user's app.
+        """Interleave evidence from the selected protocol scopes.
 
         Search every scope even when one has many matches. Alternating the
         result lists puts each scope near the beginning of the prompt instead
@@ -360,7 +380,7 @@ class DocumentRetriever:
         )
         stages = [
             retrieve(query, k=4, filter_dict={"protocol": protocol})
-            for protocol in ("all", "multisig_v1", "bisq_easy")
+            for protocol in protocols
         ]
         return [
             doc for group in zip_longest(*stages) for doc in group if doc is not None
@@ -406,11 +426,16 @@ class DocumentRetriever:
             _classify_query_protocol(query, detected_version)
         )
 
+        musig_scopes = _musig_scopes(query)
         try:
-            if not (is_multisig_query or mentions_bisq_easy):
+            if musig_scopes or not (is_multisig_query or mentions_bisq_easy):
                 all_docs.extend(
                     self._to_langchain_documents(
-                        self._retrieve_across_protocols(query, with_scores=False)
+                        self._retrieve_across_protocols(
+                            query,
+                            with_scores=False,
+                            protocols=musig_scopes or _DEFAULT_PROTOCOL_SCOPES,
+                        )
                     )
                 )
             elif is_multisig_query and not is_comparison_query:
@@ -517,6 +542,12 @@ class DocumentRetriever:
             logger.error(f"Error in protocol-priority retrieval: {e!s}", exc_info=True)
             logger.warning("Retrieval failed, falling back to unfiltered retrieval")
             fallback = self.retriever.retrieve(query, k=8, filter_dict=None)
+            # An unavailable protocol filter must not turn MuSig trade limits into
+            # fallback guidance for another protocol (or vice versa).
+            if musig_scopes:
+                fallback = [doc for doc in fallback if doc.protocol in musig_scopes]
+            else:
+                fallback = [doc for doc in fallback if doc.protocol != "musig"]
             fallback_docs = self._to_langchain_documents(fallback)
 
             # Define protocol priority based on query type (higher number = higher priority)
@@ -603,6 +634,7 @@ class DocumentRetriever:
         sorted_docs = sorted(docs, key=sort_key)
 
         formatted_docs = []
+        seen_wiki_notices: set[tuple[str, str]] = set()
         for doc in sorted_docs:
             # Extract metadata
             title = doc.metadata.get("title", "Unknown")
@@ -611,8 +643,12 @@ class DocumentRetriever:
 
             # Determine protocol from metadata and content
             protocol = doc.metadata.get("protocol", "all")
-            if protocol == "all":
-                # Check content for protocol-specific information
+            mixed_wiki_article = source_type == "wiki" and (
+                reviewed_wiki_category(str(title)) == "general"
+                or doc.metadata.get("wiki_product_scope") == "mixed"
+            )
+            if protocol == "all" and not mixed_wiki_article:
+                # Infer scope only for documents without an explicit mixed-product label.
                 content = doc.page_content.lower()
                 if "bisq 2" in content or "bisq2" in content or "bisq easy" in content:
                     protocol = "bisq_easy"
@@ -631,6 +667,11 @@ class DocumentRetriever:
             entry = f"[{protocol_display}] [{source_type.upper()}] {title}"
             if section:
                 entry += f" - {section}"
+            source_notice = wiki_context_notice(
+                doc.metadata, seen_notices=seen_wiki_notices
+            )
+            if source_notice:
+                entry += f"\n{source_notice}"
             entry += f"\n{doc.page_content}\n"
             formatted_docs.append(entry)
 
@@ -776,10 +817,15 @@ class DocumentRetriever:
             _classify_query_protocol(query, detected_version)
         )
 
+        musig_scopes = _musig_scopes(query)
         try:
-            if not (is_multisig_query or mentions_bisq_easy):
+            if musig_scopes or not (is_multisig_query or mentions_bisq_easy):
                 _append_results(
-                    self._retrieve_across_protocols(query, with_scores=True)
+                    self._retrieve_across_protocols(
+                        query,
+                        with_scores=True,
+                        protocols=musig_scopes or _DEFAULT_PROTOCOL_SCOPES,
+                    )
                 )
             elif is_comparison_query:
                 logger.info(
@@ -880,8 +926,13 @@ class DocumentRetriever:
                     metadata = dict(lc_doc.metadata or {})
                     if reranked_doc.id and "_retrieved_id" not in metadata:
                         metadata["_retrieved_id"] = reranked_doc.id
-                    metadata["_reranked"] = True
-                    metadata["_colbert_score"] = float(reranked_doc.score)
+                    # ColBERT marks its fallback explicitly; other protocol
+                    # implementations retain their existing success contract.
+                    metadata["_reranked"] = metadata.get("_reranked", True)
+                    if metadata["_reranked"]:
+                        metadata["_colbert_score"] = float(reranked_doc.score)
+                    else:
+                        metadata.pop("_colbert_score", None)
                     metadata["_retrieval_rank"] = len(reranked_docs)
                     lc_doc.metadata = metadata
                     reranked_docs.append(lc_doc)

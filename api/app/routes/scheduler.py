@@ -105,15 +105,17 @@ async def update_wiki(request: Request) -> dict[str, Any]:
 
     try:
         result = await update_wiki_task()
-        rebuilt = await rag_service.rebuild_live_index(force_rebuild=True)
+        pages_processed = result["pages_processed"]
+        if type(pages_processed) is not int or pages_processed < 1:
+            raise ValueError("Wiki refresh did not report a positive article count")
+        rebuilt = await rag_service.rebuild_live_index(
+            force_rebuild=True, expected_wiki_pages=pages_processed
+        )
         if not rebuilt:
             raise RuntimeError("RAG index rebuild did not complete")
     except Exception as error:
         raise _task_failure("wiki update", error) from error
 
-    pages_processed = (
-        int(result.get("pages_processed", 0)) if isinstance(result, dict) else 0
-    )
     return {
         "status": "completed",
         "pages_processed": pages_processed,
