@@ -1,8 +1,10 @@
 """Exercise the weekly import, publication failure handling and retrieval metadata."""
 
+import hashlib
 import json
 from types import SimpleNamespace
 
+import httpx
 import pytest
 from app.scripts import update_wiki
 from app.services import published_wiki
@@ -39,15 +41,29 @@ def inventory(paths):
 async def test_scheduled_import_reaches_wiki_loader(tmp_path, monkeypatch):
     settings = SimpleNamespace(WIKI_DIR_PATH=str(tmp_path / "wiki"))
     responses = {published_wiki.INDEX_URL: inventory([ROUTE]), URL: HTML.encode()}
-    monkeypatch.setattr(
-        published_wiki, "_fetch", lambda client, url: (responses[url], BUILD)
-    )
+    reads = []
+
+    def fetch(client, url):
+        reads.append(url)
+        modified = (
+            BUILD
+            if url == published_wiki.INDEX_URL
+            else "Mon, 30 Nov 2026 11:04:37 GMT"
+        )
+        return responses[url], modified
+
+    monkeypatch.setattr(published_wiki, "_fetch", fetch)
     monkeypatch.setattr(update_wiki, "get_settings", lambda: settings)
     assert await update_wiki.main() == {"pages_processed": 1}
     (doc,) = WikiService(settings).load_wiki_data()
     assert doc.metadata["url"] == URL
     assert doc.metadata["protocol"] == "multisig_v1"
+    assert reads == [published_wiki.INDEX_URL, URL, URL, published_wiki.INDEX_URL]
     assert doc.metadata["publication_modified"] == BUILD
+    assert (
+        doc.metadata["published_html_sha256"]
+        == hashlib.sha256(HTML.encode()).hexdigest()
+    )
     assert doc.metadata["source_revision"]["id"] == "34"
     assert "Needs maintainer review" in wiki_context_notice(doc.metadata)
     assert "Needs maintainer review" not in doc.page_content
@@ -63,15 +79,27 @@ async def test_scheduled_import_reaches_wiki_loader(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize(
     "problem",
-    ["empty", "route", "fetch", "build", "canonical", "title", "body", "inventory"],
+    [
+        "empty",
+        "route",
+        "fetch",
+        "changed_body",
+        "canonical",
+        "title",
+        "body",
+        "inventory",
+        "inventory_metadata",
+        "second_fetch",
+    ],
 )
 def test_failed_import_preserves_cache(tmp_path, monkeypatch, problem):
     target = tmp_path / "processed_wiki.jsonl"
     target.write_bytes(b"existing snapshot\n")
     calls = 0
+    article_calls = 0
 
     def fetch(client, url):
-        nonlocal calls
+        nonlocal calls, article_calls
         if url == published_wiki.INDEX_URL:
             calls += 1
             if problem == "empty":
@@ -80,9 +108,14 @@ def test_failed_import_preserves_cache(tmp_path, monkeypatch, problem):
                 return inventory(["/wiki/../review/"]), BUILD
             if problem == "inventory" and calls > 1:
                 return inventory([ROUTE, "/wiki/new/"]), BUILD
+            if problem == "inventory_metadata" and calls > 1:
+                index = json.loads(inventory([ROUTE]))
+                index["pages"][ROUTE]["sections"] = {"limits": "New section"}
+                return json.dumps(index).encode(), BUILD
             return inventory([ROUTE]), BUILD
         assert url == URL
-        if problem == "fetch":
+        article_calls += 1
+        if problem == "fetch" or (problem == "second_fetch" and article_calls == 2):
             raise OSError("article unavailable")
         html = HTML
         if problem == "canonical":
@@ -91,10 +124,40 @@ def test_failed_import_preserves_cache(tmp_path, monkeypatch, problem):
             html = html.replace("<h1>SEPA", "<h1>Different")
         if problem == "body":
             html = html.replace("wiki-recovered-article", "navigation")
-        return html.encode(), "another build" if problem == "build" else BUILD
+        if problem == "changed_body" and article_calls == 2:
+            html = html.replace("Open settings.", "Open another menu.")
+        return html.encode(), BUILD
 
     monkeypatch.setattr(published_wiki, "_fetch", fetch)
     with pytest.raises((ValueError, OSError)):
         published_wiki.refresh_published_wiki(tmp_path)
     assert list(tmp_path.iterdir()) == [target]
     assert target.read_bytes() == b"existing snapshot\n"
+
+
+def test_revalidation_503_exhaustion_keeps_complete_cache(tmp_path, monkeypatch):
+    target = tmp_path / "processed_wiki.jsonl"
+    target.write_bytes(b"previous complete snapshot\n")
+    article_reads = 0
+
+    def serve(request):
+        nonlocal article_reads
+        if str(request.url) == published_wiki.INDEX_URL:
+            return httpx.Response(200, content=inventory([ROUTE]))
+        assert str(request.url) == URL
+        article_reads += 1
+        if article_reads == 1:
+            return httpx.Response(200, content=HTML.encode())
+        return httpx.Response(503, headers={"Retry-After": "0"})
+
+    real_client = httpx.Client
+
+    def client(**kwargs):
+        return real_client(transport=httpx.MockTransport(serve), **kwargs)
+
+    monkeypatch.setattr(published_wiki.httpx, "Client", client)
+    with pytest.raises(httpx.HTTPStatusError):
+        published_wiki.refresh_published_wiki(tmp_path)
+    assert article_reads == 3
+    assert list(tmp_path.iterdir()) == [target]
+    assert target.read_bytes() == b"previous complete snapshot\n"
