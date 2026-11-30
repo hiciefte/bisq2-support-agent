@@ -4,7 +4,10 @@ import hashlib
 import json
 import re
 import tempfile
+import time
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -19,14 +22,41 @@ from bs4 import BeautifulSoup, NavigableString, Tag
 INDEX_URL = "https://bisq.wiki/saved-wiki-links.json"
 
 
-def _fetch(client: httpx.Client, url: str) -> tuple[bytes, str]:
+def _retry_delay(response: httpx.Response) -> float | None:
+    """Honor short Retry-After values. Leave longer or invalid waits to the next run."""
+    value = response.headers.get("Retry-After")
+    if value is None:
+        return 1.0
+    value = value.strip()
+    if len(value) > 64:
+        return None
+    if value.isascii() and value.isdecimal():
+        delay = float(value)
+    else:
+        try:
+            when = parsedate_to_datetime(value)
+            if when.tzinfo is None:
+                return None
+            delay = max(0.0, (when - datetime.now(timezone.utc)).total_seconds())
+        except (ValueError, TypeError, OverflowError):
+            return None
+    return delay if delay <= 5 else None
+
+
+def _fetch(client: httpx.Client, url: str) -> tuple[bytes, str | None]:
     """Read one public document. Only the fixed index and validated article routes enter here."""
     request = client.build_request("GET", url)
     try:
         response = client.send(request, stream=True)
     except (httpx.ConnectError, httpx.ConnectTimeout):
-        # A connect failure precedes the GET response. Retry this public read once.
         response = client.send(request, stream=True)
+    else:
+        if response.status_code in (502, 503, 504):
+            delay = _retry_delay(response)
+            if delay is not None:
+                response.close()
+                time.sleep(delay)
+                response = client.send(request, stream=True)
     try:
         response.raise_for_status()
         if response.status_code != 200:
@@ -36,12 +66,12 @@ def _fetch(client: httpx.Client, url: str) -> tuple[bytes, str]:
             data.extend(block)
             if len(data) > 8 * 1024 * 1024:
                 raise ValueError(f"Documentation response too large: {url}")
-        return bytes(data), response.headers["Last-Modified"]
+        return bytes(data), response.headers.get("Last-Modified")
     finally:
         response.close()
 
 
-def _inventory(client: httpx.Client) -> tuple[dict[str, str], str]:
+def _inventory(client: httpx.Client) -> tuple[dict[str, str], str | None, str]:
     body, published = _fetch(client, INDEX_URL)
     index = json.loads(body)
     if index["version"] != 1:
@@ -58,7 +88,7 @@ def _inventory(client: httpx.Client) -> tuple[dict[str, str], str]:
         f"/{alias}/" for alias in index["routes"] if alias.startswith("wiki/")
     }:
         raise ValueError("Incomplete canonical documentation inventory")
-    return pages, published
+    return pages, published, hashlib.sha256(body).hexdigest()
 
 
 def _text(node: Tag, url: str) -> tuple[str, str]:
@@ -95,14 +125,14 @@ def _text(node: Tag, url: str) -> tuple[str, str]:
     return visible, node.get_text().strip()
 
 
-def _article(page: tuple[str, str], *, client: httpx.Client, published: str) -> dict:
+def _article(
+    page: tuple[str, str], *, client: httpx.Client, published: str | None
+) -> dict:
     path, title = page
     url = documentation_url(path)
     if not url:
         raise ValueError(f"Invalid documentation route: {path}")
-    html, modified = _fetch(client, url)
-    if modified != published:
-        raise ValueError(f"Documentation build changed during import: {url}")
+    html, _ = _fetch(client, url)
     soup = BeautifulSoup(html.decode("utf-8"), "html.parser")
     canonical = soup.select_one("link[rel=canonical]")
     heading = soup.select_one("main h1")
@@ -139,9 +169,10 @@ def _article(page: tuple[str, str], *, client: httpx.Client, published: str) -> 
         "content": content,
         "category": reviewed_wiki_category(title) or category,
         "documentation_path": path,
-        "publication_modified": published,
         "published_html_sha256": hashlib.sha256(html).hexdigest(),
     }
+    if published is not None:
+        record["publication_modified"] = published
     if mixed_products:
         record["wiki_product_scope"] = "mixed"
     notes = [
@@ -164,6 +195,16 @@ def _article(page: tuple[str, str], *, client: httpx.Client, published: str) -> 
     return record
 
 
+def _verify_article(article: tuple[str, str], *, client: httpx.Client) -> None:
+    path, expected_sha256 = article
+    url = documentation_url(path)
+    if not url:
+        raise ValueError(f"Invalid documentation route: {path}")
+    body, _ = _fetch(client, url)
+    if hashlib.sha256(body).hexdigest() != expected_sha256:
+        raise ValueError(f"Documentation article changed during import: {url}")
+
+
 def refresh_published_wiki(wiki_dir: Path) -> int:
     """Stage every article before replacing the cache shared with the retrieval index."""
     wiki_dir.mkdir(parents=True, exist_ok=True)
@@ -172,21 +213,33 @@ def refresh_published_wiki(wiki_dir: Path) -> int:
     # Share one bounded-lifetime connection pool between the inventory and the
     # four article workers. HTTPX retains its normal system proxy/TLS settings.
     with httpx.Client(
-        timeout=httpx.Timeout(30, connect=5), follow_redirects=False
+        timeout=httpx.Timeout(30, connect=5),
+        follow_redirects=False,
+        headers={"Cache-Control": "no-cache"},
     ) as client:
-        pages, published = _inventory(client)
+        pages, published, index_sha256 = _inventory(client)
         with tempfile.NamedTemporaryFile(
             dir=wiki_dir, delete=False, mode="w", encoding="utf-8"
         ) as staged:
             try:
+                digests = []
                 with ThreadPoolExecutor(max_workers=4) as pool:
                     for record in pool.map(
                         partial(_article, client=client, published=published),
                         sorted(pages.items()),
                     ):
                         staged.write(json.dumps(record, ensure_ascii=False) + "\n")
+                        digests.append(
+                            (
+                                record["documentation_path"],
+                                record["published_html_sha256"],
+                            )
+                        )
+                    # Finish the first pass before verifying any article.
+                    list(pool.map(partial(_verify_article, client=client), digests))
                 staged.close()
-                if _inventory(client) != (pages, published):
+                final_index, _ = _fetch(client, INDEX_URL)
+                if hashlib.sha256(final_index).hexdigest() != index_sha256:
                     raise ValueError("Documentation inventory changed during import")
                 replace_wiki_file(staged.name, destination, expected_preimage=preimage)
             finally:

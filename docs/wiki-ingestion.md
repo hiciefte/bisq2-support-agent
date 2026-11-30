@@ -9,16 +9,23 @@ and imports each rendered article, including accepted edits and restored templat
 content. Links use the published route, including separate addresses for
 similarly named pages. Legacy cache entries retain title-based citations.
 
-Every article must match the indexed title, canonical URL and the GitHub Pages
-build's Last-Modified header. The job checks the inventory again before
-atomically replacing the cache. A failed download or parsing error preserves
-the previous cache. After a successful import, the scheduler requests the live
-RAG rebuild. If that rebuild fails, the endpoint reports failure and the newly
-published cache remains available for retry.
+Every article must match its indexed title and canonical URL. After staging all
+articles, the job reads each article again and compares its full HTML digest.
+It also compares the full inventory digest from the start and end of the import.
+The job replaces the cache atomically only after both checks pass. A failed
+download, parsing error or digest mismatch preserves the previous cache. Each
+public GET can retry once on a connection failure or an HTTP 502, 503 or 504.
+For these HTTP errors the job waits one second by default and honors a valid
+Retry-After of up to five seconds. A longer requested wait ends the import.
 
-Each record includes the canonical route, published HTML digest, publication
-header and original revision label when available. Published historical
-warnings and migration checks accompany retrieved chunks as separate context.
+After a successful import, the scheduler requests the live RAG rebuild. If that
+rebuild fails, the endpoint reports failure and the newly published cache
+remains available for retry.
+
+Each record includes the canonical route, published HTML digest, inventory
+Last-Modified header and original revision label when available. Published
+historical warnings and migration checks accompany retrieved chunks as separate
+context.
 Product filters use reviewed exceptions, then published product labels. Pages
 without product labels use the existing content classifier.
 
