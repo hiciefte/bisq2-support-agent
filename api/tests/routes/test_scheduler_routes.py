@@ -108,7 +108,8 @@ def test_update_wiki_rebuilds_the_live_rag_index(
         events.append("wiki")
         return {"pages_processed": 12}
 
-    async def rebuild(*, force_rebuild: bool) -> bool:
+    async def rebuild(*, force_rebuild: bool, expected_wiki_pages: int) -> bool:
+        assert expected_wiki_pages == 12
         assert force_rebuild is True
         events.append("rebuild")
         return True

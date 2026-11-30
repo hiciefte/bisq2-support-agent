@@ -25,8 +25,8 @@ SINGLE_OPERATOR_RUNBOOK = (
 )
 DIGEST_REF_PATTERN = re.compile(r"^\S+@sha256:[0-9a-f]{64}$")
 WEB_RUNTIME_PACKAGES = {
-    "libcrypto3=3.5.9-r0",
-    "libssl3=3.5.9-r0",
+    "libcrypto3=3.5.9-r1",
+    "libssl3=3.5.9-r1",
     "musl=1.2.5-r24",
     "musl-utils=1.2.5-r24",
     "zlib=1.4-r0",

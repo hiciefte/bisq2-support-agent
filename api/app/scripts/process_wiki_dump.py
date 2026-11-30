@@ -21,7 +21,7 @@ from typing import Any, Dict, List, Optional
 
 from app.scripts.wiki_atomic import capture_wiki_preimage, replace_wiki_file
 from app.scripts.wiki_text import WikiTextRenderer, redirect_directive, template_key
-from app.services.wiki_metadata import reviewed_wiki_category
+from app.services.wiki_metadata import classify_wiki_content
 
 # Configure logging
 logging.basicConfig(
@@ -222,110 +222,7 @@ class WikiDumpProcessor:
         self.source_gaps = result.source_gaps
         return result.text
 
-    def categorize_content(
-        self, title: str, content: str, rendered_content: str = ""
-    ) -> str:
-        """Classify cues from raw and rendered content without duplicating them."""
-        reviewed_category = reviewed_wiki_category(title)
-        if reviewed_category is not None:
-            return reviewed_category
-        title_lower = title.lower()
-        sources = (content.lower(), rendered_content.lower())
-
-        # Define Bisq 2 specific page titles and patterns
-        bisq2_titles = [
-            "bisq 2",
-            "bisq easy",
-            "bsq swaps",
-            "bisq 2 roles",
-            "automatic backup script",
-        ]
-
-        # Define Bisq 1 specific page titles and patterns
-        bisq1_titles = [
-            "arbitration",
-            "arbitrator",
-            "bsq",
-            "mediator",
-            "security deposits",
-            "mediation",
-            "dispute resolution",
-            "refund agent",
-            "burningman",
-            "burning man",
-            "dao",
-            "bisq 1",
-        ]
-
-        # Check for exact title matches first
-        for bisq2_title in bisq2_titles:
-            if bisq2_title in title_lower:
-                return "bisq2"
-
-        for bisq1_title in bisq1_titles:
-            if bisq1_title in title_lower:
-                return "bisq1"
-
-        # Content-based pattern analysis
-        bisq2_score = 0
-        bisq1_score = 0
-
-        # Bisq 2 indicators
-        bisq2_patterns = [
-            "bisq easy",
-            "reputation-based",
-            "no security deposit",
-            "trade protocols",
-            "multiple identities",
-            "multiple trade protocols",
-            "bisq 2",
-            "bisq2",
-            "600 usd",
-            "$600",
-            "novice bitcoin",
-            "reputation system",
-            "bonded roles",
-        ]
-
-        # Bisq 1 indicators
-        bisq1_patterns = [
-            "multisig",
-            "2-of-2 multisig",
-            "arbitration",
-            "security deposits",
-            "time-locked",
-            "delayed payout",
-            "v1.2",
-            "version 1.",
-            "mediation",
-            "dispute resolution",
-            "dao voting",
-            "bsq burning",
-            "refund agent",
-        ]
-
-        for pattern in bisq2_patterns:
-            bisq2_score += max(source.count(pattern) for source in sources)
-
-        for pattern in bisq1_patterns:
-            bisq1_score += max(source.count(pattern) for source in sources)
-
-        # Determine category based on scores
-        if bisq2_score > bisq1_score and bisq2_score > 0:
-            return "bisq2"
-        elif bisq1_score > bisq2_score and bisq1_score > 0:
-            return "bisq1"
-        else:
-            # Additional context clues for general content
-            if any("bisq 2" in source or "bisq2" in source for source in sources):
-                return "bisq2"
-            elif any(
-                "bisq 1" in source or any(v in source for v in ["v1.2", "version 1"])
-                for source in sources
-            ):
-                return "bisq1"
-            else:
-                return "general"
+    categorize_content = staticmethod(classify_wiki_content)
 
     def process_page(self, page: ET.Element) -> Optional[Dict]:
         """Process a single wiki page."""

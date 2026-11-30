@@ -45,8 +45,10 @@ outside this capability.
 The four API ingestion modules `download_bisq2_media_wiki.py`,
 `process_wiki_dump.py`, `wiki_text.py`, and `wiki_atomic.py` under
 `api/app/scripts/` also select an API rebuild. This is an exact source-path
-exception: other scripts, including the update wrapper and index/recovery tools,
-remain refused. Classifying these files does not run ingestion, promote wiki
+exception. For the switch to published documentation, the planner and host
+also accept the precise old and new non-executable Git blobs of the weekly
+update wrapper. Other wrapper edits, mode changes, additions, deletions and
+index/recovery tools remain refused. Classifying these files does not run ingestion, promote wiki
 files, rebuild an index, or authorize a data change. Existing channel-policy,
 approval, backup and rollback requirements still apply; the controller does not
 support preserving an active Matrix staff pilot during a release.

@@ -9,11 +9,21 @@ from __future__ import annotations
 
 import json
 from copy import deepcopy
+from datetime import date
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
-SOURCE_FIELDS = ("source_revision", "source_gaps", "redirect_target")
+SOURCE_FIELDS = (
+    "source_revision",
+    "source_gaps",
+    "redirect_target",
+    "documentation_path",
+    "wiki_product_scope",
+    "publication_modified",
+    "published_html_sha256",
+    "publication_notes",
+)
 
 
 @lru_cache(maxsize=1)
@@ -46,6 +56,25 @@ def wiki_source_provenance(metadata: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
+def _published_check_covers_review(published: str, review: dict[str, Any]) -> bool:
+    """Recognize a complete duplicate in the site's rendered migration checks."""
+    if review.get("status") != "verified-against-pinned-source":
+        return False
+    checked = date.fromisoformat(review["checked_at"])
+    paragraphs = {" ".join(part.split()) for part in published.split("\n\n")}
+    evidence = {
+        line.removesuffix(")").rpartition(" (")[2]
+        for line in paragraphs
+        if line.startswith("- ") and line.endswith(")")
+    }
+    return (
+        f"{review['title']} Checked against pinned source" in paragraphs
+        and f"Checked {checked.day} {checked:%b %Y}" in paragraphs
+        and " ".join(review["body"].split()) in paragraphs
+        and all(source["url"] in evidence for source in review["sources"])
+    )
+
+
 def wiki_context_notice(
     metadata: dict[str, Any], *, seen_notices: set[tuple[str, str]] | None = None
 ) -> str:
@@ -60,7 +89,9 @@ def wiki_context_notice(
     revision = provenance.get("source_revision") or {}
     timestamp = revision.get("timestamp")
     revision_id = revision.get("id")
-    if timestamp:
+    if revision.get("label") and provenance.get("documentation_path"):
+        date_note = f"Original wiki revision: {revision['label']}. The published article can include subsequent edits."
+    elif timestamp:
         date_note = f"Article revision timestamp: {timestamp}"
         if revision_id:
             date_note += f" (revision {revision_id})"
@@ -73,6 +104,15 @@ def wiki_context_notice(
         "Historical wiki text is not proof of current software behavior or policy. "
         "The dated checks below cover only their stated claims and releases.",
     ]
+    publication_notes = provenance.get("publication_notes", [])
+    for note in publication_notes:
+        key = (str(provenance.get("documentation_path")), note)
+        if seen_notices is None or key not in seen_notices:
+            lines.append(
+                f"Published documentation note (migration checks are automated and lack maintainer review): {note}"
+            )
+            if seen_notices is not None:
+                seen_notices.add(key)
     if provenance.get("redirect_target"):
         lines.append(
             "Original redirect target: "
@@ -109,6 +149,14 @@ def wiki_context_notice(
                 )
                 continue
             seen_notices.add(notice_key)
+        if any(
+            _published_check_covers_review(note, notice) for note in publication_notes
+        ):
+            lines.append(
+                f"Reviewed source check [{notice['id']}; checked {notice['checked_at']}] "
+                "is included in the published note above."
+            )
+            continue
         lines.append(
             f"Reviewed source check [{notice['id']}; checked {notice['checked_at']}]: "
             + notice["body"]

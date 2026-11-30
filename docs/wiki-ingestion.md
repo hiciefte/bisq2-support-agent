@@ -1,6 +1,46 @@
 # Wiki ingestion and recovery checks
 
-The wiki cache is a text source for retrieval, not a complete MediaWiki backup.
+## Scheduled documentation import
+
+The weekly job imports the site published by
+[bisq-network/documentation](https://github.com/bisq-network/documentation).
+It reads canonical article routes from the [published index](https://bisq.wiki/saved-wiki-links.json)
+and imports each rendered article, including accepted edits and restored template
+content. Links use the published route, including separate addresses for
+similarly named pages. Legacy cache entries retain title-based citations.
+
+Every article must match the indexed title, canonical URL and the GitHub Pages
+build's Last-Modified header. The job checks the inventory again before
+atomically replacing the cache. A failed download or parsing error preserves
+the previous cache. After a successful import, the scheduler requests the live
+RAG rebuild. If that rebuild fails, the endpoint reports failure and the newly
+published cache remains available for retry.
+
+Each record includes the canonical route, published HTML digest, publication
+header and original revision label when available. Published historical
+warnings and migration checks accompany retrieved chunks as separate context.
+Product filters use reviewed exceptions, then published product labels. Pages
+without product labels use the existing content classifier.
+
+To verify the current corpus without rebuilding an index, run from the API
+directory in the application Python environment.
+
+    python - <<'PYTHON'
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+    from app.services.published_wiki import refresh_published_wiki
+    from app.services.wiki_service import WikiService
+
+    with TemporaryDirectory() as directory:
+        count = refresh_published_wiki(Path(directory))
+        docs = WikiService().load_wiki_data(directory)
+        assert len(docs) == count and all(doc.metadata["url"] for doc in docs)
+        print(f"Loaded {count} published wiki articles")
+    PYTHON
+
+## Historical MediaWiki exports
+
+The following tools process saved MediaWiki data for recovery and comparison.
 The downloader captures one revision of main-namespace pages, including
 redirects, and template definitions (namespace 10). It does not capture upload
 binaries, other namespaces, or full revision history. Content and revision

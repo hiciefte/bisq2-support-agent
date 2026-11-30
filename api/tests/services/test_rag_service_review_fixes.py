@@ -103,6 +103,21 @@ class TestChainUsesPreRetrievedDocs:
     """A2: no version-blind duplicate retrieval in the answer path."""
 
     @pytest.mark.asyncio
+    async def test_published_route_and_legacy_fallback_in_answer_sources(self, service):
+        published, legacy = _make_docs()
+        published.metadata.update(title="SEPA", documentation_path="/wiki/sepa-p551/")
+        legacy.metadata["documentation_path"] = "//invalid.example/"
+        service.document_retriever.retrieve_with_scores.return_value = (
+            [published, legacy],
+            [0.9, 0.8],
+        )
+        result = await service.query("How do SEPA payments work?", chat_history=[])
+        assert [source["url"] for source in result["sources"]] == [
+            "https://bisq.wiki/wiki/sepa-p551/",
+            "https://bisq.wiki/Reputation",
+        ]
+
+    @pytest.mark.asyncio
     async def test_setup_applies_learned_source_weights_before_loading(
         self, test_settings
     ):
