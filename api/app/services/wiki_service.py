@@ -1,5 +1,5 @@
 """
-Wiki service for loading and processing MediaWiki documents for the Bisq Support Assistant.
+Wiki service for loading and processing wiki documents for the Bisq Support Assistant.
 
 This service handles loading wiki documentation from processed JSONL files,
 processing the documents, and preparing them for use in the RAG system.
@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Dict, List
 
 from app.services.wiki_metadata import reviewed_wiki_category
 from app.services.wiki_provenance import wiki_source_provenance
+from app.utils.wiki_url_generator import documentation_url
 from langchain_core.documents import Document
 
 if TYPE_CHECKING:
@@ -86,7 +87,7 @@ class WikiService:
                     # Extract section information from content
                     content = entry["content"]
                     section = ""
-                    if "==" in content:
+                    if "documentation_path" not in entry and "==" in content:
                         # Get the first section header
                         section_match = re.search(r"==\s*(.*?)\s*==", content)
                         if section_match:
@@ -120,6 +121,8 @@ class WikiService:
                     doc.metadata.update(
                         wiki_source_provenance({**entry, "type": "wiki"})
                     )
+                    if url := documentation_url(entry.get("documentation_path")):
+                        doc.metadata["url"] = url
                     documents.append(doc)
 
             logger.info(f"Loaded {len(documents)} wiki documents from JSONL file")

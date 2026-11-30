@@ -13,7 +13,15 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
-SOURCE_FIELDS = ("source_revision", "source_gaps", "redirect_target")
+SOURCE_FIELDS = (
+    "source_revision",
+    "source_gaps",
+    "redirect_target",
+    "documentation_path",
+    "publication_modified",
+    "published_html_sha256",
+    "publication_notes",
+)
 
 
 @lru_cache(maxsize=1)
@@ -60,7 +68,9 @@ def wiki_context_notice(
     revision = provenance.get("source_revision") or {}
     timestamp = revision.get("timestamp")
     revision_id = revision.get("id")
-    if timestamp:
+    if revision.get("label") and provenance.get("documentation_path"):
+        date_note = f"Original wiki revision: {revision['label']}. The published article can include subsequent edits."
+    elif timestamp:
         date_note = f"Article revision timestamp: {timestamp}"
         if revision_id:
             date_note += f" (revision {revision_id})"
@@ -73,6 +83,14 @@ def wiki_context_notice(
         "Historical wiki text is not proof of current software behavior or policy. "
         "The dated checks below cover only their stated claims and releases.",
     ]
+    for note in provenance.get("publication_notes", []):
+        key = (str(provenance.get("documentation_path")), note)
+        if seen_notices is None or key not in seen_notices:
+            lines.append(
+                f"Published documentation note (migration checks are automated and lack maintainer review): {note}"
+            )
+            if seen_notices is not None:
+                seen_notices.add(key)
     if provenance.get("redirect_target"):
         lines.append(
             "Original redirect target: "

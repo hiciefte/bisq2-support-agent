@@ -68,7 +68,7 @@ from app.utils.instrumentation import (
     track_tokens_and_cost,
     update_error_rate,
 )
-from app.utils.wiki_url_generator import generate_wiki_url
+from app.utils.wiki_url_generator import documentation_url, generate_wiki_url
 from fastapi import Request
 
 # Core LangChain imports
@@ -1851,9 +1851,13 @@ class SimplifiedRAGService:
                 if doc.metadata.get("type") == "wiki":
                     # Generate wiki URL for wiki sources
                     canonical_url = canonical_url_for_metadata(doc.metadata)
-                    wiki_url = canonical_url or generate_wiki_url(
-                        title=title,
-                        section=section,
+                    wiki_url = (
+                        canonical_url
+                        or documentation_url(doc.metadata.get("documentation_path"))
+                        or generate_wiki_url(
+                            title=title,
+                            section=section,
+                        )
                     )
 
                     sources.append(
