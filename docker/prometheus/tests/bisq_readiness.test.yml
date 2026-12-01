@@ -1,0 +1,115 @@
+rule_files:
+  - ../alert_rules.yml
+evaluation_interval: 1m
+
+tests:
+  - name: Monitor each scheduled capability only on API instances that expect it
+    interval: 1m
+    input_series:
+      # Both probes are regularly refreshed, and export is disabled.
+      - series: 'bisq2_api_live_data_enabled{job="api",instance="healthy"}'
+        values: &one '1+0x40'
+      - series: 'bisq2_api_market_prices_last_check_timestamp{job="api",instance="healthy"}'
+        values: &fresh '0+60x40'
+      - series: 'bisq2_api_offerbook_last_check_timestamp{job="api",instance="healthy"}'
+        values: *fresh
+      - series: 'bisq2_api_export_last_check_timestamp{job="api",instance="healthy"}'
+        values: &zero '0+0x40'
+      - series: 'bisq2_api_export_readiness_status{job="api",instance="healthy"}'
+        values: *zero
+      - series: 'bisq2_api_last_check_timestamp{job="matrix-alert-relay"}'
+        values: *zero
+      # Price gets stuck while offerbook keeps updating the aggregate. Price recovers at minute 35.
+      - series: 'bisq2_api_live_data_enabled{job="api",instance="prices-stalled"}'
+        values: *one
+      - series: 'bisq2_api_market_prices_last_check_timestamp{job="api",instance="prices-stalled"}'
+        values: '1+0x34 2100+60x5'
+      - series: 'bisq2_api_offerbook_last_check_timestamp{job="api",instance="prices-stalled"}'
+        values: *fresh
+      - series: 'bisq2_api_last_check_timestamp{job="api",instance="prices-stalled"}'
+        values: *fresh
+      # Offerbook never appears, despite ongoing market checks.
+      - series: 'bisq2_api_live_data_enabled{job="api",instance="missing-offerbook"}'
+        values: *one
+      - series: 'bisq2_api_market_prices_last_check_timestamp{job="api",instance="missing-offerbook"}'
+        values: *fresh
+      - series: 'process_start_time_seconds{job="api",instance="missing-offerbook"}'
+        values: *one
+      # The feature is enabled but neither live-data probe has ever initialized.
+      - series: 'bisq2_api_live_data_enabled{job="api",instance="never-checked"}'
+        values: *one
+      - series: 'bisq2_api_market_prices_last_check_timestamp{job="api",instance="never-checked"}'
+        values: *zero
+      - series: 'bisq2_api_offerbook_last_check_timestamp{job="api",instance="never-checked"}'
+        values: *zero
+      - series: 'process_start_time_seconds{job="api",instance="never-checked"}'
+        values: *one
+      # Disabled live data is quiet even with a retained timestamp and idle gauges.
+      - series: 'bisq2_api_live_data_enabled{job="api",instance="disabled"}'
+        values: *zero
+      - series: 'bisq2_api_last_check_timestamp{job="api",instance="disabled"}'
+        values: *one
+      # A checked, unsuccessful operation uses its existing failure alert.
+      - series: 'bisq2_api_market_prices_last_check_timestamp{job="api",instance="failure"}'
+        values: *fresh
+      - series: 'bisq2_api_market_prices_readiness_status{job="api",instance="failure"}'
+        values: *zero
+    promql_expr_test:
+      - expr: &stale 'sum by(job,instance) (ALERTS{alertname="BisqReadinessChecksStale",alertstate="firing"})'
+        eval_time: 25m
+        exp_samples: []
+      - expr: *stale
+        eval_time: 26m
+        exp_samples:
+          - labels: '{job="api",instance="prices-stalled"}'
+            value: 1
+          - labels: '{job="api",instance="missing-offerbook"}'
+            value: 1
+          - labels: '{job="api",instance="never-checked"}'
+            value: 1
+      - expr: *stale
+        eval_time: 40m
+        exp_samples:
+          - labels: '{job="api",instance="missing-offerbook"}'
+            value: 1
+          - labels: '{job="api",instance="never-checked"}'
+            value: 1
+      - expr: 'sum by(alertname,job,instance) (ALERTS{alertname=~"Bisq.*ReadinessFailed",alertstate="firing"})'
+        eval_time: 40m
+        exp_samples:
+          - labels: '{alertname="BisqMarketPricesReadinessFailed",job="api",instance="failure"}'
+            value: 1
+
+  - name: New rules retain the aggregate stale check on older API images only
+    interval: 1m
+    input_series:
+      - series: 'bisq2_api_last_check_timestamp{job="api",instance="old"}'
+        values: '1+0x40'
+      - series: 'bisq2_api_last_check_timestamp{job="matrix-alert-relay",instance="relay"}'
+        values: '1+0x40'
+      - series: 'bisq2_api_last_check_timestamp{job="api",instance="old-disabled"}'
+        values: '0+0x40'
+    promql_expr_test:
+      - expr: *stale
+        eval_time: 40m
+        exp_samples:
+          - labels: '{job="api",instance="old"}'
+            value: 1
+
+  - name: A clock in the future cannot supply evidence of a recent check or a startup grace period
+    interval: 1m
+    input_series:
+      - series: 'bisq2_api_live_data_enabled{job="api"}'
+        values: '1+0x40'
+      - series: 'process_start_time_seconds{job="api"}'
+        values: '9000+0x40'
+      - series: 'bisq2_api_market_prices_last_check_timestamp{job="api"}'
+        values: '9000+0x40'
+      - series: 'bisq2_api_offerbook_last_check_timestamp{job="api"}'
+        values: '0+60x40'
+    promql_expr_test:
+      - expr: *stale
+        eval_time: 11m
+        exp_samples:
+          - labels: '{job="api"}'
+            value: 1
