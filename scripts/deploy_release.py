@@ -79,6 +79,24 @@ WIKI_MONITORING_TRANSITIONS = {
 }
 
 
+# A rules-only follow-up on the deployed monitoring baseline. Each entry
+# binds both Git blob IDs, both modes and the change kind on both machines.
+READINESS_MONITORING_TRANSITIONS = {
+    "docker/prometheus/alert_rules.yml": (
+        b":100644 100644 23f2961f7ba330c744c069323536e931183c1410 "
+        b"ccddcced61a7659543d6788f940a7020fcfbda5c M"
+    ),
+    "docker/prometheus/tests/bisq_readiness.test.yml": (
+        b":000000 100644 0000000000000000000000000000000000000000 "
+        b"b865a9edd362fd0e6345f53c034a2745056d0c91 A"
+    ),
+    "scripts/validate-monitoring-config.sh": (
+        b":100755 100755 de94989a163000afaded93ec26d5ee82623de469 "
+        b"6102a655fe69d6a04739ff918d31ec8504b56cd5 M"
+    ),
+}
+
+
 def full_commit(value: object) -> bool:
     return isinstance(value, str) and bool(re.fullmatch(r"[0-9a-f]{40}", value))
 
@@ -147,12 +165,25 @@ def _raw_changes(
 def is_wiki_monitoring_transition(
     repository: Path, previous: str, candidate: str
 ) -> bool:
-    """Compare all four monitored paths, reading only their committed Git objects."""
-    changes = _raw_changes(
-        repository, previous, candidate, *WIKI_MONITORING_TRANSITIONS
+    return _matches_monitoring_transition(
+        repository, previous, candidate, WIKI_MONITORING_TRANSITIONS
     )
+
+
+def is_readiness_monitoring_transition(
+    repository: Path, previous: str, candidate: str
+) -> bool:
+    return _matches_monitoring_transition(
+        repository, previous, candidate, READINESS_MONITORING_TRANSITIONS
+    )
+
+
+def _matches_monitoring_transition(
+    repository: Path, previous: str, candidate: str, pins: dict[str, bytes]
+) -> bool:
+    changes = _raw_changes(repository, previous, candidate, *pins)
     return {path: header for header, path in changes} == {
-        path.encode(): header for path, header in WIKI_MONITORING_TRANSITIONS.items()
+        path.encode(): header for path, header in pins.items()
     }
 
 
@@ -196,6 +227,7 @@ def classify_services(
     include_python_runner_pins: bool = False,
     include_staff_pilot_monitoring: bool = False,
     wiki_monitoring_transition: bool = False,
+    readiness_monitoring_transition: bool = False,
 ) -> list[str]:
     """A strict source-only subset of update.sh's selective rebuild rules."""
     require(
@@ -207,7 +239,12 @@ def classify_services(
         ),
         "staff_monitoring_incompatible_capability",
     )
-    if wiki_monitoring_transition:
+    pins = (
+        READINESS_MONITORING_TRANSITIONS
+        if readiness_monitoring_transition
+        else WIKI_MONITORING_TRANSITIONS
+    )
+    if wiki_monitoring_transition or readiness_monitoring_transition:
         require(
             include_deployment_tooling
             and not (
@@ -216,14 +253,17 @@ def classify_services(
                 or include_staff_pilot_monitoring
                 or include_python_runner_pins
             )
-            and WIKI_MONITORING_TRANSITIONS.keys() <= set(paths)
+            and not (wiki_monitoring_transition and readiness_monitoring_transition)
+            and pins.keys() <= set(paths)
             and {"scripts/deploy_release.py", "scripts/lib/deployment_host.py"}
             <= set(paths),
             "wiki_monitoring_tooling_scope",
         )
     selected = set()
     for path in paths:
-        if wiki_monitoring_transition and path in WIKI_MONITORING_TRANSITIONS:
+        if (
+            wiki_monitoring_transition or readiness_monitoring_transition
+        ) and path in pins:
             continue
         if include_staff_pilot_monitoring and path in STAFF_PILOT_MONITORING_FILES:
             continue
@@ -291,6 +331,15 @@ def classify_services(
     require(
         not wiki_monitoring_transition or "api" in selected,
         "wiki_monitoring_requires_api",
+    )
+    require(
+        not readiness_monitoring_transition
+        or (
+            selected == {"api"}
+            and set(paths).intersection(DEPLOYMENT_TOOLING)
+            == {"scripts/deploy_release.py", "scripts/lib/deployment_host.py"}
+        ),
+        "readiness_monitoring_requires_api_only",
     )
     return sorted(selected)
 
@@ -561,6 +610,14 @@ def prepare(args: argparse.Namespace) -> dict:
             include_retention_monitoring=monitoring,
             include_python_runner_pins=runner_pins,
             include_staff_pilot_monitoring=staff,
+            readiness_monitoring_transition=(
+                include_tooling
+                and not (preserve_heap or monitoring or staff or runner_pins)
+                and READINESS_MONITORING_TRANSITIONS.keys() <= set(paths)
+                and is_readiness_monitoring_transition(
+                    repository, args.previous, args.commit
+                )
+            ),
             wiki_monitoring_transition=(
                 include_tooling
                 and not (preserve_heap or monitoring or staff or runner_pins)
