@@ -471,6 +471,12 @@ class StaffConversationCoordinator:
             if not row:
                 raise ValueError("Request no longer exists")
             metadata = json.loads(row[0] or "{}")
+            # Intake can race a visibility check after reading the exchange.
+            # Exclusions only grow. Merge under the write lock so a stale
+            # intake snapshot cannot resurrect a redacted or changed event.
+            key = "conversation_invalidated_event_ids"
+            if key in changes:
+                changes[key] = sorted(set(metadata.get(key, ())).union(changes[key]))
             metadata.update(changes)
             await db.execute(
                 "UPDATE escalations SET channel_metadata=? WHERE id=?",
@@ -686,14 +692,8 @@ class StaffConversationCoordinator:
                 # can disappear from the window while the previous draft
                 # still references them. Do not retain unrelated room IDs.
                 previous = metadata.get("conversation_generated_snapshot") or {}
-                aliases_by_edit = metadata.get("conversation_generated_edits", {})
                 blocked = self._excluded_event_ids(
                     {**metadata, "conversation_exchange": exchange}, now_ms=now_ms
-                )
-                blocked.update(
-                    edit
-                    for edit, original in aliases_by_edit.items()
-                    if original in blocked
                 )
                 reusable = {
                     item["event_id"]
@@ -810,6 +810,13 @@ class StaffConversationCoordinator:
                 for item in exchange
                 if item.get("replaces_event_id") in excluded
             }
+            aliases.update(
+                edit
+                for edit, original in metadata.get(
+                    "conversation_generated_edits", {}
+                ).items()
+                if original in excluded
+            )
             if aliases <= excluded:
                 return excluded
             excluded.update(aliases)

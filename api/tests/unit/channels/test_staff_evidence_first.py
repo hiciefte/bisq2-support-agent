@@ -65,12 +65,45 @@ def guide(content):
         ("Step A is not applicable to Bisq 2. Use step B instead.", True),
         ("This guide is not applicable to Bisq 2.", False),
         ("Scope: Not for Bisq Easy.", False),
+        ("Note: Not for Bisq 2.", False),
+        ("The following instructions are not applicable to Bisq 2.", False),
+        ("This guide is for Bisq 1 only. It does not apply to Bisq 2.", False),
+        ("Step 2 does not apply to Bisq 2. Try step 3 instead.", True),
+        ("This step is not for Bisq 2. Use the alternative.", True),
+        ("Step A is not for Bisq 2. Note: Not for Bisq 2.", False),
         ("Overview. This procedure does not apply to Bisq 2.", False),
     ],
 )
 def test_distinguish_local_and_guide_wide_exclusions(content, eligible):
     result = source_applicability(guide(content), product="bisq2")
     assert result["eligible_for_reply"] is eligible
+
+
+def test_excluded_procedure_cannot_reach_prompt_or_supply_a_citation():
+    evidence = guide("Note: Not for Bisq 2. Use a legacy procedure.").model_copy(
+        update={"title": "General guide"}
+    )
+    model = Mock()
+    model.invoke.return_value = SimpleNamespace(
+        content=json.dumps(
+            dict(
+                action="reply",
+                reply="Use the legacy procedure.",
+                staff_note="Based on the guide.",
+                source_ids=["g1"],
+                reason="Test",
+            )
+        )
+    )
+    result = StaffContextService(model).preview(
+        StaffContextRequest(
+            question="I use Bisq 2. How do I connect?", evidence=[evidence]
+        )
+    )
+    payload = json.loads(model.invoke.call_args.args[0])
+    assert payload["evidence"] == []
+    assert result.validation_diagnostic == "inapplicable_source"
+    assert result.rendered_note is None
 
 
 def test_conditional_step_and_single_followup_share_a_cited_reply():

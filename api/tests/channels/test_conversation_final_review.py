@@ -280,6 +280,32 @@ async def test_peer_redaction_survives_eviction_from_optional_context(
     assert "private" not in json.dumps(payload).lower()
 
 
+async def test_concurrent_invalidation_survives_peer_intake(coordinator, monkeypatch):
+    first = await coordinator.ingest(
+        turn("$source", "Private diagnostic", 1000), now_ms=1000
+    )
+    snapshot = await coordinator.snapshot(first.case_id, now_ms=11000)
+    original = coordinator._change
+    seen = []
+
+    async def concurrent_change(case_id, **changes):
+        if not seen and "conversation_exchange" in changes:
+            seen.append(case_id)
+            await coordinator.invalidate_visible_event(snapshot, "$source")
+        await original(case_id, **changes)
+
+    monkeypatch.setattr(coordinator, "_change", concurrent_change)
+    await coordinator.ingest(
+        turn("$peer", "New context", 12000, sender=HELPER),
+        now_ms=12000,
+        allow_new=False,
+    )
+    assert seen == [first.case_id]
+    fresh = await coordinator.snapshot(first.case_id, now_ms=13000)
+    assert "$source" not in {t.event_id for t in fresh.turns}
+    assert "Private diagnostic" not in json.dumps(fresh.prompt_payload())
+
+
 def test_other_participant_cannot_supersede_requester_resolution():
     turns = (
         turn("$fixed", "It works now", 1000),

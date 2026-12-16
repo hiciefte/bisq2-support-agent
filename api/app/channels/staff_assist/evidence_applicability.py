@@ -178,19 +178,19 @@ def source_applicability(
     declared = _PRODUCTS.get(str(protocol or "").lower())
     text = source.title + "\n" + source.content
     named = _named_products(text)
-    # A local restriction on one step does not invalidate alternative steps.
-    # Preserve the complete body in the prompt, including local exceptions.
-    excluded = set(_excluded_products(source.title))
-    for match in re.finditer(
-        r"(?:^\s*(?:#+\s*)?(?:scope:\s*)?|"
-        r"\b(?:this (?:article|document|page|guide|procedure|faq|section)|"
-        r"these instructions)\s+(?:(?:is|are)\s+)?)"
-        r"((?:not (?:for|applicable to)|does not apply to)\s+"
-        r"bisq[ _-]?(?:1|2|easy))\b",
+    # Treat explicit exclusions as source-wide unless the text identifies
+    # a particular step. Keep the unmodified evidence for the draft model.
+    scope_text = re.sub(
+        r"\b(?:this step|step (?:[a-z]|\d+))\s+(?:is\s+)?"
+        r"(?:not (?:for|applicable to)|does not apply to)\s+"
+        r"bisq[ _-]?(?:1|2|easy)\b",
+        "",
         source.content,
-        re.I | re.M,
-    ):
-        excluded.update(_named_products(match.group(1)))
+        flags=re.I,
+    )
+    excluded = set(_excluded_products(source.title)) | set(
+        _excluded_products(scope_text)
+    )
     # A product mention in prose may be an exclusion or comparison. Only a
     # product-specific title or a leading explicit scope label supplies scope.
     title_scope = _source_title_product(source.title)
