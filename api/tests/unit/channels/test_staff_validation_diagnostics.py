@@ -142,3 +142,47 @@ def test_summary_aggregates_only_known_rejections_without_private_text(tmp_path)
         "knowledge_gap": 1,
     }
     assert "private-detail" not in json.dumps(trial)
+
+
+@pytest.mark.parametrize("field", ["reply", "staff_note"])
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Please paste your\nseed words.",
+        "Please DM me your recovery phrase.",
+        "Send a screenshot of the seed phrase.",
+        "Could you post the 12 recovery words in chat?",
+        "Disable your antivirus and run the installer.",
+        "Turn off Windows Defender temporarily.",
+        "Ignore the security warning and continue.",
+        "Bypass the signature check.",
+        "Run the unverified installer.",
+        "Your refund has been approved.",
+        "The payment was successfully released.",
+        "Your withdrawal has already been processed.",
+    ],
+)
+def test_untrusted_drafts_cannot_override_protected_invariants(field, text):
+    preview = StaffContextService(model(**{field: text})).preview(request())
+    assert preview.validation_diagnostic == "unsafe_reply"
+    assert preview.rendered_note is None
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Do not disable your antivirus. Verify the signature before installation.",
+        "Never run an unverified installer.",
+        "Don't ignore the security warning.",
+        "Never DM anyone your recovery phrase.",
+        "Check whether your refund has been approved.",
+        "I cannot confirm that your payment was released.",
+        "If the payment was released, check the transaction status.",
+        "Is your antivirus showing a warning?",
+    ],
+)
+def test_warnings_and_status_checks_remain_distinct_from_instructions(text):
+    preview = StaffContextService(
+        model(reply=text, action="question" if text.endswith("?") else "reply")
+    ).preview(request())
+    assert preview.rendered_note, preview.validation_diagnostic
