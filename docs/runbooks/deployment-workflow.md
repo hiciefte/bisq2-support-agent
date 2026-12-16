@@ -42,6 +42,16 @@ The planner accepts a conservative subset of selective API/web source changes.
 The production web image recipe (`docker/web/Dockerfile`) selects a web rebuild,
 including for a runtime-package security update. Other Docker recipes remain
 outside this capability.
+The four API ingestion modules `download_bisq2_media_wiki.py`,
+`process_wiki_dump.py`, `wiki_text.py`, and `wiki_atomic.py` under
+`api/app/scripts/` also select an API rebuild. This is an exact source-path
+exception. For the switch to published documentation, the planner and host
+also accept the precise old and new non-executable Git blobs of the weekly
+update wrapper. Other wrapper edits, mode changes, additions, deletions and
+index/recovery tools remain refused. Classifying these files does not run ingestion, promote wiki
+files, rebuild an index, or authorize a data change. Existing channel-policy,
+approval, backup and rollback requirements still apply; the controller does not
+support preserving an active Matrix staff pilot during a release.
 By default it refuses operational scripts, migrations, runtime data, catalogues,
 Compose, unknown paths and mismatched services. The explicit capabilities below
 admit only their individually bound exceptions. Dependency
@@ -71,6 +81,15 @@ wrong pins refuse the release. A v3 plan requires a `deployment-approval-v3`
 record with an identical `tooling_sha256` map; an ordinary v2 approval cannot
 authorize it. Review the complete tooling diff before granting that capability.
 Existing plans and attempted operations must never be upgraded in place.
+
+For the wiki alert correction, tooling-v3 also recognizes the exact reviewed
+Git transitions of the two public monitoring files, the rule test and its
+validator. The API and Matrix relay must run the new API image. At source
+publication the controller verifies the rules and dashboard bytes as read by
+their respective services. It restores public read access to these files if
+the private release umask produced mode 0600. It validates the Prometheus
+configuration, reloads it once, and checks for a newer successful reload.
+Grafana reads its provisioned dashboard on its normal polling interval.
 
 ### Preserve an already-applied Bisq2 heap repair
 
@@ -392,7 +411,8 @@ The supported sequence is:
 
 1. Verify the exact source, quality gate, fresh identities and preserved state;
    build immutable images while current services remain available.
-2. Pause the same scheduler only if this operation owns that change. Capture an
+2. For an expected monitoring interruption, see [planned release pauses](scheduler-heartbeat.md#planned-release-pauses).
+   Pause the same scheduler only if this operation owns that change. Capture an
    encrypted prechange backup, promptly resume its writers and verify API routing,
    then transfer ciphertext and verify a full isolated restore before switching
    services.

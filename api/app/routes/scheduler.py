@@ -9,6 +9,7 @@ from typing import Any
 from app.core.config import Settings, get_settings
 from app.core.security import verify_scheduler_access
 from app.metrics.privacy_metrics import record_privacy_retention_failure
+from app.metrics.task_metrics import instrument_wiki_update
 from app.services.privacy_retention_service import RETENTION_STORE_GROUPS
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from starlette.concurrency import run_in_threadpool
@@ -34,11 +35,14 @@ async def process_feedback_task() -> Any:
     return await main()
 
 
-async def update_wiki_task() -> Any:
-    """Load optional wiki-download dependencies only for the weekly job."""
-    from app.scripts.update_wiki import main
+async def update_wiki_task() -> dict[str, int]:
+    """Run the blocking documentation import outside the API event loop."""
+    from app.services.published_wiki import refresh_published_wiki
 
-    return await main()
+    count = await run_in_threadpool(
+        refresh_published_wiki, Path(get_settings().WIKI_DIR_PATH)
+    )
+    return {"pages_processed": count}
 
 
 def run_reconciliation(**kwargs: Any) -> dict[str, Any]:
@@ -99,21 +103,24 @@ async def process_feedback() -> dict[str, Any]:
 
 
 @router.post("/update-wiki")
+@instrument_wiki_update
 async def update_wiki(request: Request) -> dict[str, Any]:
     """Refresh wiki data and rebuild the live retrieval index."""
     rag_service = _require_app_service(request, "rag_service")
 
     try:
         result = await update_wiki_task()
-        rebuilt = await rag_service.rebuild_live_index(force_rebuild=True)
+        pages_processed = result["pages_processed"]
+        if type(pages_processed) is not int or pages_processed < 1:
+            raise ValueError("Wiki refresh did not report a positive article count")
+        rebuilt = await rag_service.rebuild_live_index(
+            force_rebuild=True, expected_wiki_pages=pages_processed
+        )
         if not rebuilt:
             raise RuntimeError("RAG index rebuild did not complete")
     except Exception as error:
         raise _task_failure("wiki update", error) from error
 
-    pages_processed = (
-        int(result.get("pages_processed", 0)) if isinstance(result, dict) else 0
-    )
     return {
         "status": "completed",
         "pages_processed": pages_processed,

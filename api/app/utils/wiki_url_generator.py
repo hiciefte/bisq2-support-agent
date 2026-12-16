@@ -5,6 +5,7 @@ with security measures to prevent URL injection and open redirect vulnerabilitie
 """
 
 import logging
+import re
 from typing import FrozenSet, Optional
 from urllib.parse import quote, urlparse
 
@@ -172,3 +173,10 @@ def generate_wiki_url(
     """
     generator = WikiUrlGenerator(base_url=base_url)
     return generator.generate_url(title=title, section=section)
+
+
+def documentation_url(path: object) -> Optional[str]:
+    """Build a citation only for a canonical article route on the published site."""
+    if isinstance(path, str) and re.fullmatch(r"/wiki/[a-z0-9]+(?:-[a-z0-9]+)*/", path):
+        return f"https://bisq.wiki{path}"
+    return None

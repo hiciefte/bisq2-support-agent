@@ -148,11 +148,15 @@ async def lifespan(app: FastAPI):
 
     # Initialize task metrics persistence and restore values
     logger.info("Initializing task metrics persistence...")
-    from app.metrics.task_metrics import restore_metrics_from_database
+    from app.metrics.task_metrics import (
+        BISQ2_API_LIVE_DATA_ENABLED,
+        restore_metrics_from_database,
+    )
     from app.utils.task_metrics_persistence import init_persistence
 
     init_persistence(settings)
     restore_metrics_from_database()
+    BISQ2_API_LIVE_DATA_ENABLED.set(settings.ENABLE_BISQ_MCP_INTEGRATION)
     logger.info("Task metrics persistence initialized and restored")
 
     logger.info("Initializing WikiService...")

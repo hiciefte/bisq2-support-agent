@@ -154,12 +154,24 @@ class ColBERTReranker(RerankerProtocol):
 
         effective_top_n = top_n or self.top_n
 
+        def original_order() -> List[RetrievedDocument]:
+            """Preserve retrieval scores and provenance when no ranking succeeds."""
+            results = []
+            for doc in documents[:effective_top_n]:
+                metadata = dict(doc.metadata)
+                metadata.pop("_colbert_score", None)
+                metadata["_reranked"] = False
+                results.append(
+                    RetrievedDocument(doc.content, metadata, doc.score, doc.id)
+                )
+            return results
+
         # If reranking is disabled, just return top_n documents
         if not self.settings.ENABLE_COLBERT_RERANK:
             if require_model:
                 raise RuntimeError("ColBERT reranking disabled")
             logger.debug("ColBERT reranking disabled, returning original order")
-            return documents[:effective_top_n]
+            return original_order()
 
         # Ensure model is loaded
         if not self._ensure_model_loaded():
@@ -168,11 +180,16 @@ class ColBERTReranker(RerankerProtocol):
             logger.warning(
                 "ColBERT model not available, returning documents without reranking"
             )
-            return documents[:effective_top_n]
+            return original_order()
 
         try:
-            # Extract document texts for reranking
-            doc_texts = [doc.content for doc in documents]
+            # Equal text has the same relevance, but may have distinct source
+            # metadata. Rank each text once, then expand tied originals in
+            # retrieval order without attaching one source's metadata to another.
+            by_text: dict[str, List[RetrievedDocument]] = {}
+            for doc in documents:
+                by_text.setdefault(doc.content, []).append(doc)
+            doc_texts = list(by_text)
 
             # Rerank using ColBERT
             logger.debug(
@@ -183,14 +200,14 @@ class ColBERTReranker(RerankerProtocol):
             reranked_results = self._model.rerank(  # type: ignore[attr-defined]
                 query=query,
                 documents=doc_texts,
-                k=effective_top_n,
+                k=min(effective_top_n, len(doc_texts)),
             )
             if require_model and not reranked_results:
                 raise ValueError("ColBERT returned no ranked evidence")
 
             # Map reranked results back to RetrievedDocument objects
             reranked_docs = []
-            seen_content: set[str] = set()
+            seen_texts: set[str] = set()
             for result in reranked_results:
                 if require_model:
                     if isinstance(result, dict):
@@ -203,13 +220,12 @@ class ColBERTReranker(RerankerProtocol):
                         not isinstance(content, str)
                         or type(score) not in (int, float)
                         or not math.isfinite(score)
-                        or content in seen_content
-                        or sum(doc.content == content for doc in documents) != 1
+                        or content in seen_texts
+                        or len(by_text.get(content, [])) != 1
                     ):
                         raise ValueError(
                             "ColBERT returned ambiguous or invalid evidence"
                         )
-                    seen_content.add(content)
                 # RAGatouille returns dict with 'content' and 'score'
                 if isinstance(result, dict):
                     content = result.get("content", "")
@@ -218,47 +234,36 @@ class ColBERTReranker(RerankerProtocol):
                     # Handle tuple format (content, score)
                     content, score = result if len(result) == 2 else (result[0], 0.0)
 
-                # Find matching original document
-                matching_doc = None
-                for doc in documents:
-                    if doc.content == content:
-                        matching_doc = doc
-                        break
-
-                if matching_doc:
-                    # Create new doc with updated score
+                if content not in by_text or content in seen_texts:
+                    # An orphan or repeated result cannot establish a ranking
+                    # of the original evidence candidates.
+                    logger.warning("Invalid source mapping in rerank results")
+                    return original_order()
+                seen_texts.add(content)
+                for matching_doc in by_text[content]:
+                    metadata = dict(matching_doc.metadata)
+                    metadata["_reranked"] = True
+                    metadata["_colbert_score"] = float(score)
                     reranked_docs.append(
                         RetrievedDocument(
                             content=matching_doc.content,
-                            metadata=matching_doc.metadata,
+                            metadata=metadata,
                             score=float(score),
                             id=matching_doc.id,
-                        )
-                    )
-                else:
-                    if require_model:
-                        raise ValueError("ColBERT returned unknown evidence")
-                    # Document not found in original list (shouldn't happen)
-                    logger.warning("Reranked document not found in original list")
-                    reranked_docs.append(
-                        RetrievedDocument(
-                            content=content,
-                            metadata={},
-                            score=float(score),
                         )
                     )
 
             logger.info(
                 f"ColBERT reranking complete: {len(documents)} -> {len(reranked_docs)} documents"
             )
-            return reranked_docs
+            return reranked_docs[:effective_top_n]
 
         except Exception as e:
             logger.error(f"ColBERT reranking failed: {e}", exc_info=True)
             if require_model:
                 raise
             # Fallback: return original documents without reranking
-            return documents[:effective_top_n]
+            return original_order()
 
     def rerank_with_threshold(
         self,

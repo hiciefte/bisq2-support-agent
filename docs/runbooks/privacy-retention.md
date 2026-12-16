@@ -140,8 +140,13 @@ future timestamps, stale telemetry, and multiple exporter targets fail closed.
 Missing metric groups are reported as one incident with their count, rather
 than several identical notifications. Actual recorded retention failures,
 overdue data, and the independent Matrix alert-relay retention checks remain
-critical. The hold warning uses the existing twelve-hour warning repeat route;
-it is not a retention-compliance or data-age assessment.
+critical. The hold warning normally repeats every twelve hours. During an
+acknowledged prototype hold, the operator can silence the current
+`PrivacyRetentionHeld` warning in Alertmanager until the next hold review.
+Match its exact alert name, severity, component, job and instance. Record the
+silence ID and expiry, and expire it when the hold changes. The hold remains
+visible in Prometheus. Keep invalid-hold, missing-proof, retention-failure and
+age-limit alerts routed to the operator.
 
 During deployment, verify the heartbeat script bytes visible inside the running
 scheduler: the script is a single-file bind mount, so replacing its host path

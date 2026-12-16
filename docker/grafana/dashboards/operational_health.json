@@ -96,7 +96,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "min({__name__=~\"training_sync_last_status|wiki_update_last_run_status|bisq2_api_health_status\"})",
+          "expr": "min({job=\"api\",__name__=~\"training_sync_last_status|wiki_update_last_run_status|bisq2_api_health_status\"})",
           "refId": "A"
         }
       ],
@@ -306,7 +306,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "time() - wiki_update_last_success_timestamp",
+          "expr": "time() - wiki_update_last_success_timestamp{job=\"api\"}",
           "refId": "A"
         }
       ],
@@ -1455,7 +1455,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "wiki_update_last_run_status",
+          "expr": "wiki_update_last_run_status{job=\"api\"}",
           "legendFormat": "Wiki Update Status",
           "refId": "A"
         }
@@ -1545,7 +1545,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "wiki_update_pages_processed",
+          "expr": "wiki_update_pages_processed{job=\"api\"}",
           "legendFormat": "Pages Processed",
           "refId": "A"
         }
@@ -1646,7 +1646,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "histogram_quantile(0.95, rate(wiki_update_duration_seconds_bucket[5m]))",
+          "expr": "histogram_quantile(0.95, rate(wiki_update_duration_seconds_bucket{job=\"api\"}[5m]))",
           "legendFormat": "P95 Duration",
           "refId": "A"
         }

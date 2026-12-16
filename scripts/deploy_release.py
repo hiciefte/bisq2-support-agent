@@ -48,6 +48,64 @@ STAFF_QUALITY_WORKFLOW_SHA256 = (
     "55977306e317b37d8a32377655207c437e22b189a539210c8ce8f52941734c5f",
 )
 
+# These modules run in the API image's wiki ingestion path. This exact exception
+# does not admit other operational scripts or authorize a corpus/index update.
+WIKI_RUNTIME_MODULES = frozenset(
+    {
+        "api/app/scripts/download_bisq2_media_wiki.py",
+        "api/app/scripts/process_wiki_dump.py",
+        "api/app/scripts/wiki_atomic.py",
+        "api/app/scripts/wiki_text.py",
+    }
+)
+
+# Reviewed transition from the MediaWiki wrapper to the published-site importer.
+# Both the planner and host read this raw record from their own Git objects.
+WIKI_UPDATE_WRAPPER = "api/app/scripts/update_wiki.py"
+WIKI_UPDATE_TRANSITION = (
+    b":100644 100644 f387c37f8db694dee9913f41a87f758fad8feedb "
+    b"276c31968fa3fb3007879283404444b25ea19507 M"
+)
+
+# This release's dashboard and rule changes are one transition. Keep resource
+# permissions, both endpoint blobs, and the newly added fixture in the identity.
+WIKI_MONITORING_TRANSITIONS = {
+    "docker/grafana/dashboards/operational_health.json": (
+        b":100644 100644 93ea44226629e4bb21c4d84a47a986afd889af92 "
+        b"cc50136a87f24a5e3e186b7b6c58ac049c1535e1 M"
+    ),
+    "docker/prometheus/alert_rules.yml": (
+        b":100644 100644 9d70499673d2df12792a72653168257a7beb3bca "
+        b"23f2961f7ba330c744c069323536e931183c1410 M"
+    ),
+    "docker/prometheus/tests/wiki_update.test.yml": (
+        b":000000 100644 0000000000000000000000000000000000000000 "
+        b"f5f898a6b3d5172d5b532f86dc9778453274772f A"
+    ),
+    "scripts/validate-monitoring-config.sh": (
+        b":100755 100755 34dda2975ae0bb771645475cac5f23cdc72bba86 "
+        b"de94989a163000afaded93ec26d5ee82623de469 M"
+    ),
+}
+
+
+# A rules-only follow-up on the deployed monitoring baseline. Each entry
+# binds both Git blob IDs, both modes and the change kind on both machines.
+READINESS_MONITORING_TRANSITIONS = {
+    "docker/prometheus/alert_rules.yml": (
+        b":100644 100644 23f2961f7ba330c744c069323536e931183c1410 "
+        b"ccddcced61a7659543d6788f940a7020fcfbda5c M"
+    ),
+    "docker/prometheus/tests/bisq_readiness.test.yml": (
+        b":000000 100644 0000000000000000000000000000000000000000 "
+        b"b865a9edd362fd0e6345f53c034a2745056d0c91 A"
+    ),
+    "scripts/validate-monitoring-config.sh": (
+        b":100755 100755 de94989a163000afaded93ec26d5ee82623de469 "
+        b"6102a655fe69d6a04739ff918d31ec8504b56cd5 M"
+    ),
+}
+
 
 def full_commit(value: object) -> bool:
     return isinstance(value, str) and bool(re.fullmatch(r"[0-9a-f]{40}", value))
@@ -92,7 +150,9 @@ def local_git(repository: Path, *args: str) -> bytes:
     return result.stdout
 
 
-def changed_paths(repository: Path, previous: str, candidate: str) -> list[str]:
+def _raw_changes(
+    repository: Path, previous: str, candidate: str, *paths: str
+) -> list[tuple[bytes, bytes]]:
     raw = local_git(
         repository,
         "diff",
@@ -105,11 +165,41 @@ def changed_paths(repository: Path, previous: str, candidate: str) -> list[str]:
         previous,
         candidate,
         "--",
+        *paths,
     )
     entries = raw.split(b"\0")
     require(entries.pop() == b"" and len(entries) % 2 == 0, "source_diff_format")
+    return list(zip(entries[::2], entries[1::2]))
+
+
+def is_wiki_monitoring_transition(
+    repository: Path, previous: str, candidate: str
+) -> bool:
+    return _matches_monitoring_transition(
+        repository, previous, candidate, WIKI_MONITORING_TRANSITIONS
+    )
+
+
+def is_readiness_monitoring_transition(
+    repository: Path, previous: str, candidate: str
+) -> bool:
+    return _matches_monitoring_transition(
+        repository, previous, candidate, READINESS_MONITORING_TRANSITIONS
+    )
+
+
+def _matches_monitoring_transition(
+    repository: Path, previous: str, candidate: str, pins: dict[str, bytes]
+) -> bool:
+    changes = _raw_changes(repository, previous, candidate, *pins)
+    return {path: header for header, path in changes} == {
+        path.encode(): header for path, header in pins.items()
+    }
+
+
+def changed_paths(repository: Path, previous: str, candidate: str) -> list[str]:
     paths = []
-    for header, name in zip(entries[::2], entries[1::2]):
+    for header, name in _raw_changes(repository, previous, candidate):
         require(
             bool(
                 re.fullmatch(
@@ -131,6 +221,8 @@ def changed_paths(repository: Path, previous: str, candidate: str) -> list[str]:
             and not any(part in {"", ".", ".."} for part in path.split("/")),
             "unsupported_source_path",
         )
+        if path == WIKI_UPDATE_WRAPPER:
+            require(header == WIKI_UPDATE_TRANSITION, "unsupported_change_scope")
         paths.append(path)
     require(0 < len(paths) <= 4096, "source_change_count")
     return sorted(paths)
@@ -145,6 +237,8 @@ def classify_services(
     include_python_runner_pins: bool = False,
     include_staff_pilot_monitoring: bool = False,
     include_staff_quality_tools: bool = False,
+    wiki_monitoring_transition: bool = False,
+    readiness_monitoring_transition: bool = False,
 ) -> list[str]:
     """A strict source-only subset of update.sh's selective rebuild rules."""
     require(
@@ -166,6 +260,27 @@ def classify_services(
         ),
         "staff_quality_incompatible_capability",
     )
+    pins = (
+        READINESS_MONITORING_TRANSITIONS
+        if readiness_monitoring_transition
+        else WIKI_MONITORING_TRANSITIONS
+    )
+    if wiki_monitoring_transition or readiness_monitoring_transition:
+        require(
+            include_deployment_tooling
+            and not (
+                preserve_bisq2_heap_repair
+                or include_retention_monitoring
+                or include_staff_pilot_monitoring
+                or include_python_runner_pins
+                or include_staff_quality_tools
+            )
+            and not (wiki_monitoring_transition and readiness_monitoring_transition)
+            and pins.keys() <= set(paths)
+            and {"scripts/deploy_release.py", "scripts/lib/deployment_host.py"}
+            <= set(paths),
+            "wiki_monitoring_tooling_scope",
+        )
     selected = set()
     for path in paths:
         if include_staff_quality_tools and path == STAFF_QUALITY_WORKFLOW:
@@ -174,6 +289,10 @@ def classify_services(
         if include_staff_quality_tools and path in STAFF_QUALITY_FILES:
             if path in STAFF_QUALITY_TOOLS:
                 selected.add("api")
+            continue
+        if (
+            wiki_monitoring_transition or readiness_monitoring_transition
+        ) and path in pins:
             continue
         if include_staff_pilot_monitoring and path in STAFF_PILOT_MONITORING_FILES:
             continue
@@ -193,6 +312,9 @@ def classify_services(
             "CONTRIBUTING.md",
             "LICENSE",
         }:
+            continue
+        if path in WIKI_RUNTIME_MODULES or path == WIKI_UPDATE_WRAPPER:
+            selected.add("api")
             continue
         parts = PurePosixPath(path).parts
         require(
@@ -234,6 +356,19 @@ def classify_services(
     require(
         not include_staff_pilot_monitoring or "api" in selected,
         "staff_monitoring_requires_api",
+    )
+    require(
+        not wiki_monitoring_transition or "api" in selected,
+        "wiki_monitoring_requires_api",
+    )
+    require(
+        not readiness_monitoring_transition
+        or (
+            selected == {"api"}
+            and set(paths).intersection(DEPLOYMENT_TOOLING)
+            == {"scripts/deploy_release.py", "scripts/lib/deployment_host.py"}
+        ),
+        "readiness_monitoring_requires_api_only",
     )
     return sorted(selected)
 
@@ -569,6 +704,22 @@ def prepare(args: argparse.Namespace) -> dict:
             include_python_runner_pins=runner_pins,
             include_staff_pilot_monitoring=staff,
             include_staff_quality_tools=quality,
+            readiness_monitoring_transition=(
+                include_tooling
+                and not (preserve_heap or monitoring or staff or runner_pins)
+                and READINESS_MONITORING_TRANSITIONS.keys() <= set(paths)
+                and is_readiness_monitoring_transition(
+                    repository, args.previous, args.commit
+                )
+            ),
+            wiki_monitoring_transition=(
+                include_tooling
+                and not (preserve_heap or monitoring or staff or runner_pins)
+                and WIKI_MONITORING_TRANSITIONS.keys() <= set(paths)
+                and is_wiki_monitoring_transition(
+                    repository, args.previous, args.commit
+                )
+            ),
         ),
         "service_selection_mismatch",
     )

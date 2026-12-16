@@ -104,6 +104,7 @@ def _order_independent_binds(value: object) -> object:
         return value
 
     def canonical_absolute(path: str) -> bool:
+        """Reject relative paths, root, and ambiguous path components."""
         return path.startswith("/") and all(
             part not in {"", ".", ".."} for part in path.split("/")[1:]
         )
@@ -395,6 +396,8 @@ class DeploymentHost:
         validate_profile(profile)
         validate_approval(approval, plan, profile)
         self.plan, self.profile, self.approval = plan, profile, approval
+        self.wiki_monitoring_transition = False
+        self.readiness_monitoring_transition = False
         self.host = profile["host"]
         self.install = Path(self.host["repository"])
         self.candidate = Path(self.host["candidate"])
@@ -533,8 +536,12 @@ class DeploymentHost:
 
     def _source(self, published=False):
         from deploy_release import (
+            READINESS_MONITORING_TRANSITIONS,
+            WIKI_MONITORING_TRANSITIONS,
             changed_paths,
             classify_services,
+            is_readiness_monitoring_transition,
+            is_wiki_monitoring_transition,
             monitoring_hashes,
             preserved_heap_hashes,
             python_runner_hashes,
@@ -588,9 +595,25 @@ class DeploymentHost:
             "deployment-plan-v6",
             "deployment-plan-v7",
         }
+        readiness_monitoring = (
+            self.plan["schema"] == "deployment-plan-v3"
+            and READINESS_MONITORING_TRANSITIONS.keys() <= set(paths)
+            and is_readiness_monitoring_transition(
+                self.candidate, source["previous_commit"], source["candidate_commit"]
+            )
+        )
+        wiki_monitoring = (
+            self.plan["schema"] == "deployment-plan-v3"
+            and WIKI_MONITORING_TRANSITIONS.keys() <= set(paths)
+            and is_wiki_monitoring_transition(
+                self.candidate, source["previous_commit"], source["candidate_commit"]
+            )
+        )
         require(
             classify_services(
                 paths,
+                wiki_monitoring_transition=wiki_monitoring,
+                readiness_monitoring_transition=readiness_monitoring,
                 include_deployment_tooling=tooling,
                 preserve_bisq2_heap_repair=heap,
                 include_retention_monitoring=monitoring,
@@ -690,6 +713,8 @@ class DeploymentHost:
         self._git(
             self.install, "cat-file", "-e", source["candidate_commit"] + "^{commit}"
         )
+        self.wiki_monitoring_transition = wiki_monitoring
+        self.readiness_monitoring_transition = readiness_monitoring
 
     def _heap_worktree(self):
         """Only one unstaged candidate-identical Compose repair may pre-exist."""
@@ -799,23 +824,43 @@ class DeploymentHost:
             ),
         }
 
-    def _monitoring_expected_rules(self, prometheus, raw):
+    def _format_promql(self, prometheus, query, label):
+        return (
+            self._run(
+                [
+                    "docker",
+                    "exec",
+                    prometheus["Id"],
+                    "/bin/promtool",
+                    "--experimental",
+                    "promql",
+                    "format",
+                    query,
+                ],
+                label,
+            )
+            .decode()
+            .strip()
+        )
+
+    def _monitoring_expected_rules(self, prometheus, raw, *, wanted=None):
         # This capability intentionally accepts the checked-in indentation and
         # plain/literal expressions only; it is not a permissive YAML parser.
         text = raw.decode("utf-8")
         blocks = re.split(r"(?m)^      - (alert|record): ([A-Za-z0-9_:]+)\n", text)
-        wanted = {
-            "privacy_retention:verified_scheduler_hold",
-            "PrivacyRetentionHeld",
-            "PrivacyRetentionHoldInvalid",
-            "PrivacyRetentionMetricsMissing",
-            "PrivacyRetentionJobStale",
-            "PrivacyRetentionLogMetricsMissing",
-            "PrivacyRetentionLogJobStale",
-            "PrivacyRetentionWindowExceeded",
-        }
-        if self.plan["schema"] == "deployment-plan-v6":
-            wanted.add(STAFF_PILOT_ALERT)
+        if wanted is None:
+            wanted = {
+                "privacy_retention:verified_scheduler_hold",
+                "PrivacyRetentionHeld",
+                "PrivacyRetentionHoldInvalid",
+                "PrivacyRetentionMetricsMissing",
+                "PrivacyRetentionJobStale",
+                "PrivacyRetentionLogMetricsMissing",
+                "PrivacyRetentionLogJobStale",
+                "PrivacyRetentionWindowExceeded",
+            }
+            if self.plan["schema"] == "deployment-plan-v6":
+                wanted.add(STAFF_PILOT_ALERT)
         expected = {}
         for index in range(1, len(blocks), 3):
             kind, name, body = blocks[index : index + 3]
@@ -836,22 +881,8 @@ class DeploymentHost:
                 bool(expression) and expression not in {">", "|-", "|+"},
                 "host_monitoring_rule_expression",
             )
-            formatted = (
-                self._run(
-                    [
-                        "docker",
-                        "exec",
-                        prometheus["Id"],
-                        "/bin/promtool",
-                        "--experimental",
-                        "promql",
-                        "format",
-                        expression,
-                    ],
-                    "monitoring-rule-format",
-                )
-                .decode()
-                .strip()
+            formatted = self._format_promql(
+                prometheus, expression, "monitoring-rule-format"
             )
             expected[name] = {
                 "query": formatted,
@@ -860,7 +891,7 @@ class DeploymentHost:
         require(set(expected) == wanted, "host_monitoring_rule_set")
         return expected
 
-    def _monitoring_loaded_rules(self, prometheus):
+    def _live_monitoring_rules(self, prometheus):
         raw = self._run(
             [
                 "docker",
@@ -881,6 +912,10 @@ class DeploymentHost:
         )
         rules = [rule for group in groups for rule in group.get("rules", [])]
         require(len(rules) <= 1000, "host_monitoring_loaded_rules")
+        return rules
+
+    def _monitoring_loaded_rules(self, prometheus):
+        rules = self._live_monitoring_rules(prometheus)
         wanted = {
             "privacy_retention:verified_scheduler_hold",
             "PrivacyRetentionHeld",
@@ -919,22 +954,8 @@ class DeploymentHost:
             require(
                 isinstance(query, str) and bool(query), "host_monitoring_loaded_rules"
             )
-            formatted = (
-                self._run(
-                    [
-                        "docker",
-                        "exec",
-                        prometheus["Id"],
-                        "/bin/promtool",
-                        "--experimental",
-                        "promql",
-                        "format",
-                        query,
-                    ],
-                    "monitoring-loaded-rule-format",
-                )
-                .decode()
-                .strip()
+            formatted = self._format_promql(
+                prometheus, query, "monitoring-loaded-rule-format"
             )
             require(
                 {"query": formatted, "type": rule["type"]}
@@ -1546,6 +1567,166 @@ class DeploymentHost:
             self.install, "update-index", "--cacheinfo", "100755," + blob + "," + name
         )
 
+    def _check_prometheus_config(self, prometheus):
+        self._run(
+            [
+                "docker",
+                "exec",
+                prometheus["Id"],
+                "/bin/promtool",
+                "check",
+                "config",
+                "/etc/prometheus/prometheus.yml",
+            ],
+            "monitoring-config-check",
+        )
+
+    def _signal_prometheus_reload(self, prometheus):
+        self._check_prometheus_config(prometheus)
+        self._hup_prometheus(prometheus)
+
+    def _hup_prometheus(self, prometheus):
+        self._run(
+            ["docker", "kill", "--signal", "HUP", prometheus["Id"]], "monitoring-reload"
+        )
+
+    def _publish_monitoring_file(self, containers, service, name, mounted):
+        path = self.install / name
+        expected = digest((self.candidate / name).read_bytes())
+        require(path.resolve(strict=True) == path, "host_monitoring_public_path")
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            require(
+                stat.S_ISREG(info.st_mode)
+                and info.st_nlink == 1
+                and info.st_uid == os.geteuid()
+                and info.st_size <= 2 * 1024 * 1024
+                and stat.S_IMODE(info.st_mode) in (0o600, 0o644)
+                and digest(stream.read()) == expected,
+                "host_monitoring_public_file",
+            )
+            # The release's private umask can replace a public Git blob at
+            # 0600. Set only these exact reviewed files readable by services.
+            if stat.S_IMODE(info.st_mode) != 0o644:
+                os.fchmod(stream.fileno(), 0o644)
+                os.fsync(stream.fileno())
+        output = self._run(
+            ["docker", "exec", containers[service]["Id"], "sha256sum", mounted],
+            "wiki-monitoring-mounted-" + service,
+        )
+        require(
+            output.decode().split() == [expected, mounted],
+            "host_monitoring_mounted_bytes",
+        )
+
+    def _publish_wiki_monitoring(self):
+        """Activate both public files after the validated tooling-v3 transition."""
+        containers = self._inspect()
+        for service, name, mounted in (
+            (
+                "prometheus",
+                "docker/prometheus/alert_rules.yml",
+                "/etc/prometheus/alert_rules.yml",
+            ),
+            (
+                "grafana",
+                "docker/grafana/dashboards/operational_health.json",
+                "/var/lib/grafana/dashboards/operational_health.json",
+            ),
+        ):
+            self._publish_monitoring_file(containers, service, name, mounted)
+
+        prometheus = containers["prometheus"]
+        before = self._monitoring_reload_state(prometheus)
+        require(before["success"] == 1, "host_monitoring_reload_drift")
+        self._signal_prometheus_reload(prometheus)
+        deadline = time.monotonic() + self.host["readiness_timeout_seconds"]
+        while True:
+            state = self._monitoring_reload_state(prometheus)
+            if state["success"] == 1 and state["timestamp"] > before["timestamp"]:
+                private_bytes(
+                    self.root / "wiki-monitoring-reload.private.json", encode(state)
+                )
+                return
+            require(time.monotonic() < deadline, "host_monitoring_reload_failed")
+            time.sleep(1)
+
+    def _loaded_readiness_rule(self, prometheus, name):
+        rules = [
+            r for r in self._live_monitoring_rules(prometheus) if r.get("name") == name
+        ]
+        require(len(rules) == 1, "host_monitoring_loaded_rules")
+        rule = rules[0]
+        require(
+            rule.get("type") == "alerting"
+            and rule.get("labels") == {"component": "bisq", "severity": "warning"}
+            and rule.get("duration") == 600
+            and rule.get("health") in {"ok", "unknown"},
+            "host_monitoring_loaded_rules",
+        )
+        query = rule.get("query")
+        require(isinstance(query, str) and bool(query), "host_monitoring_loaded_rules")
+        return (
+            self._format_promql(prometheus, query, "monitoring-loaded-rule-format"),
+            rule["health"],
+        )
+
+    def _publish_readiness_monitoring(self):
+        """Make the pinned rules readable and verify the loaded readiness rule."""
+        containers = self._inspect()
+        prometheus = containers["prometheus"]
+        path = "docker/prometheus/alert_rules.yml"
+        name = "BisqReadinessChecksStale"
+        self._publish_monitoring_file(
+            containers, "prometheus", path, "/etc/prometheus/alert_rules.yml"
+        )
+        self._check_prometheus_config(prometheus)
+        wanted = {name}
+        expected = self._monitoring_expected_rules(
+            prometheus, (self.candidate / path).read_bytes(), wanted=wanted
+        )[name]["query"]
+        previous = self._monitoring_expected_rules(
+            prometheus,
+            self._git(
+                self.candidate,
+                "show",
+                self.plan["source"]["previous_commit"] + ":" + path,
+            ).encode()
+            + b"\n",
+            wanted=wanted,
+        )[name]["query"]
+        before = self._monitoring_reload_state(prometheus)
+        require(before["success"] == 1, "host_monitoring_reload_drift")
+        signalled = False
+        deadline = time.monotonic() + self.host["readiness_timeout_seconds"]
+        while True:
+            actual, health = self._loaded_readiness_rule(prometheus, name)
+            require(actual in {previous, expected}, "host_monitoring_loaded_expression")
+            state = self._monitoring_reload_state(prometheus)
+            require(state["success"] == 1, "host_monitoring_reload_failed")
+            if (
+                actual == expected
+                and health == "ok"
+                and (not signalled or state["timestamp"] > before["timestamp"])
+            ):
+                private_bytes(
+                    self.root / "readiness-monitoring.private.json",
+                    encode(
+                        {
+                            "query_sha256": digest(expected.encode()),
+                            "reload_state": state,
+                            "signalled": signalled,
+                        }
+                    ),
+                )
+                return
+            if actual == previous and not signalled:
+                self._hup_prometheus(prometheus)
+                signalled = True
+            require(time.monotonic() < deadline, "host_monitoring_reload_failed")
+            time.sleep(1)
+
     def _monitoring_reload(self):
         """Publish one HUP only from the latest proved startup reload state."""
         containers = self._inspect()
@@ -1575,21 +1756,7 @@ class DeploymentHost:
             == self._monitoring_expected_state()["reload_timestamp"],
             "host_monitoring_reload_drift",
         )
-        self._run(
-            [
-                "docker",
-                "exec",
-                prometheus["Id"],
-                "/bin/promtool",
-                "check",
-                "config",
-                "/etc/prometheus/prometheus.yml",
-            ],
-            "monitoring-config-check",
-        )
-        self._run(
-            ["docker", "kill", "--signal", "HUP", prometheus["Id"]], "monitoring-reload"
-        )
+        self._signal_prometheus_reload(prometheus)
         deadline = time.monotonic() + self.host["readiness_timeout_seconds"]
         while True:
             state = self._monitoring_reload_state(prometheus)
@@ -3047,6 +3214,10 @@ class DeploymentHost:
             self._configuration()
         if monitoring:
             self._monitoring_reload()
+        elif self.readiness_monitoring_transition:
+            self._publish_readiness_monitoring()
+        elif self.wiki_monitoring_transition:
+            self._publish_wiki_monitoring()
         self._preserved(self._inspect())
         result = {
             "candidate_commit": source["candidate_commit"],

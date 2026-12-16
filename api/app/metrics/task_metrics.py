@@ -27,6 +27,11 @@ logger = logging.getLogger(__name__)
 # Bisq2 API Health Metrics
 # =============================================================================
 
+BISQ2_API_LIVE_DATA_ENABLED = Gauge(
+    "bisq2_api_live_data_enabled",
+    "Whether this API expects periodic market-price and offerbook checks (1/0)",
+)
+
 BISQ2_API_HEALTH_STATUS = Gauge(
     "bisq2_api_health_status",
     "Health status of Bisq2 API endpoint (1=healthy, 0=unhealthy)",
