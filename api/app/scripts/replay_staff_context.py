@@ -345,6 +345,7 @@ def model_code_hashes() -> dict[str, str]:
         "channels/staff_assist/" + name
         for name in (
             "context_conversation.py",
+            "context_feedback.py",
             "context_gate.py",
             "context_trial.py",
             "staff_context.py",
@@ -355,6 +356,7 @@ def model_code_hashes() -> dict[str, str]:
     ]
     paths.extend(
         [
+            "models/staff_validation.py",
             "prompts/runtime_policy.py",
             "scripts/replay_staff_context.py",
             "scripts/summarize_staff_context.py",

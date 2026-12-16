@@ -504,7 +504,13 @@ def test_migration_contract_matches_actual_application_ddl(module):
     ],
 )
 @pytest.mark.parametrize(
-    "fault", ["wrong_columns", "missing_primary_key", "missing_constraint"]
+    "fault",
+    [
+        "wrong_columns",
+        "missing_primary_key",
+        "missing_constraint",
+        "unicode_identifier",
+    ],
 )
 def test_empty_but_malformed_new_ledger_is_not_preservation(host, module, table, fault):
     host.plan["schema"] = "deployment-plan-v7"
@@ -515,7 +521,12 @@ def test_empty_but_malformed_new_ledger_is_not_preservation(host, module, table,
             "CREATE TABLE escalations(id INTEGER PRIMARY KEY, channel TEXT, channel_metadata TEXT);"
         )
         ddl = module.STAFF_QUALITY_LEDGER_DDL[table]
-        if fault == "wrong_columns":
+        if fault == "unicode_identifier":
+            column = (
+                "started_at" if table == "matrix_context_trial_spend" else "room_id"
+            )
+            ddl = ddl.replace(column + " TEXT", column + "\u00a0 TEXT", 1)
+        elif fault == "wrong_columns":
             ddl = "CREATE TABLE " + table + " (unrelated TEXT)"
         elif fault == "missing_primary_key":
             ddl = (

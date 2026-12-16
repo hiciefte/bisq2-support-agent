@@ -20,6 +20,7 @@ _GRATITUDE = (
     r"(?:thanks?(?: you)?|thx)"
     r"(?: (?:again|a lot|so much|very much))?"
     r"(?:,? (?:guys|everyone|all|folks|both))?"
+    r"(?: for (?:your|the) help)?"
     r"(?: (?:for )?(?:the )?(?:quick|speedy|prompt|fast) (?:response|reply))?"
 )
 

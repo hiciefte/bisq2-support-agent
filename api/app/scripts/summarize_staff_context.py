@@ -17,6 +17,8 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any
 
+from app.models.staff_validation import staff_validation_category
+
 VERDICTS = ("would_send_as_is", "would_send_after_edit", "wrong", "not_needed")
 
 
@@ -55,7 +57,14 @@ def summarize(database: Path) -> list[dict[str, Any]]:
             reason = (
                 metadata.get("context_reason") or row["routing_reason"] or "unknown"
             )
+            if isinstance(reason, str) and reason.startswith("knowledge_gap:"):
+                reason = "knowledge_gap"
             trial["outcome_counts_by_reason"][reason] += 1
+            if reason == "invalid_model_output":
+                category = staff_validation_category(
+                    metadata.get("validation_diagnostic")
+                )
+                trial["invalid_model_output_by_category"][category] += 1
             history = [
                 entry["event_id"]
                 for entry in metadata.get("staff_note_history", [])
@@ -186,6 +195,9 @@ def summarize(database: Path) -> list[dict[str, Any]]:
             trial["outcome_counts_by_reason"] = dict(
                 sorted(trial["outcome_counts_by_reason"].items())
             )
+            trial["invalid_model_output_by_category"] = dict(
+                sorted(trial["invalid_model_output_by_category"].items())
+            )
             result.append(trial)
         return sorted(result, key=lambda item: item["trial_id"])
 
@@ -209,6 +221,7 @@ def _empty(trial_id: str) -> dict[str, Any]:
             "verdict_counts": dict.fromkeys(VERDICTS, 0),
         },
         "outcome_counts_by_reason": Counter(),
+        "invalid_model_output_by_category": Counter(),
         "model_usage_by_kind": None,
     }
 

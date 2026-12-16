@@ -248,6 +248,21 @@ class ContextFeedbackStore:
                 )
             await db.commit()
 
+    async def pending_reconciliations(self, trial_id: str) -> list[int]:
+        """Find committed Staff receipts whose answer projection was interrupted."""
+        async with aiosqlite.connect(self.db_path) as db:
+            cursor = await db.execute(
+                "SELECT id FROM escalations WHERE channel='matrix' "
+                "AND json_valid(channel_metadata) "
+                "AND json_extract(channel_metadata, '$.delivery_audience')='staff_room' "
+                "AND json_extract(channel_metadata, '$.response_kind')='public_context' "
+                "AND json_extract(channel_metadata, '$.context_trial_id')=? "
+                "AND json_extract(channel_metadata, '$.staff_feedback_pending')=1 "
+                "ORDER BY id LIMIT 100",
+                (trial_id,),
+            )
+            return [row[0] for row in await cursor.fetchall()]
+
     async def reconcile_answers(self, case_id: int) -> None:
         """Resolve explicitly targeted replies after their publication receipt commits."""
         async with aiosqlite.connect(self.db_path) as db:
@@ -318,6 +333,7 @@ class ContextFeedbackStore:
         ):
             metadata.pop("staff_context_proposed_answer", None)
         metadata.pop("staff_context_answer_event", None)
+        metadata.pop("staff_feedback_pending", None)
         # Matrix proposals are not Admin claims, completed responses or proof of
         # reuse. Updating a proposal must not transfer/revoke a claim or response.
         await db.execute(
@@ -337,6 +353,10 @@ class ContextFeedbackStore:
         reply_to_event_id: str = "",
         replaces_event_id: str = "",
     ) -> bool:
+        # A malformed optional Matrix relation must not lose the Staff reply
+        # or supply a non-scalar binding to SQLite. Edits inherit the original.
+        if not isinstance(reply_to_event_id, str):
+            reply_to_event_id = ""
         answer = answer.strip()
         if (
             not event_id

@@ -183,7 +183,9 @@ def test_later_requester_state_supersedes_resolution(relation, selected):
         service.classify(snapshot)
 
 
-@pytest.mark.parametrize("later", [None, "Thanks!", "It is working now"])
+@pytest.mark.parametrize(
+    "later", [None, "Thanks!", "Thanks for your help.", "It is working now"]
+)
 def test_standalone_or_reaffirmed_resolution_remains_valid(later):
     turns = [turn("$fixed", "It works now", 1000)]
     if later:
@@ -196,6 +198,86 @@ def test_standalone_or_reaffirmed_resolution_remains_valid(later):
         NS(invoke=Mock(return_value=NS(content=result.model_dump_json())))
     )
     assert service.classify(snapshot).request_resolved
+
+
+@pytest.mark.parametrize(
+    "reply,expected",
+    [("recurrence", False), ("confirmation", True), ("unknown", False)],
+)
+def test_equal_timestamp_resolution_uses_reply_not_hash(reply, expected):
+    fixed = turn(
+        "$z",
+        "It works now",
+        1000,
+        reply_to_event_id="$a" if reply == "confirmation" else None,
+    )
+    failed = turn(
+        "$a",
+        "Thanks for your help, the error is back",
+        1000,
+        reply_to_event_id="$z" if reply == "recurrence" else None,
+    )
+    snapshot = RequestSnapshot(1, ROOM, REQUESTER, 1, (failed, fixed), 1000)
+    result = decision(
+        ["$a", "$z"], category="already_answered", resolved=True
+    ).model_copy(update={"resolution_event_id": "$z"})
+    service = RequestGateService(
+        NS(invoke=Mock(return_value=NS(content=result.model_dump_json())))
+    )
+    if expected:
+        assert service.classify(snapshot).request_resolved
+    else:
+        with pytest.raises(RequestGateError, match="invalid_conversation_gate"):
+            service.classify(snapshot)
+
+
+@pytest.mark.parametrize("with_edit", [False, True])
+async def test_peer_redaction_survives_eviction_from_optional_context(
+    coordinator, monkeypatch, with_edit
+):
+    from app.channels.staff_assist import context_conversation as conversation
+
+    first = await coordinator.ingest(
+        turn("$issue", "How do I connect?", 1000), now_ms=1000
+    )
+    await coordinator.ingest(
+        turn("$peer", "Private diagnostic", 1100, sender=HELPER),
+        now_ms=1100,
+        allow_new=False,
+    )
+    if with_edit:
+        await coordinator.ingest(
+            turn(
+                "$edit",
+                "Edited private diagnostic",
+                1200,
+                sender=HELPER,
+                replaces_event_id="$peer",
+            ),
+            now_ms=1200,
+            allow_new=False,
+        )
+    snapshot = await coordinator.snapshot(first.case_id, now_ms=12000)
+    await coordinator.record_draft(
+        snapshot, NS(model_called=True, rendered_note="synthetic")
+    )
+    assert "private" in json.dumps(snapshot.prompt_payload()).lower()
+    await coordinator.ingest(
+        turn("$redaction", "", 13000, sender=HELPER, redacts_event_id="$peer"),
+        now_ms=13000,
+        allow_new=False,
+    )
+    monkeypatch.setattr(conversation, "MAX_EXCHANGE_TURNS", 3)
+    for i in range(4):
+        await coordinator.ingest(
+            turn(f"$other{i}", "Other", 14000 + i, sender=HELPER),
+            now_ms=14000 + i,
+            allow_new=False,
+        )
+    current = await coordinator.snapshot(first.case_id, now_ms=25000)
+    payload = current.prompt_payload()
+    assert payload["previous_generated_request"]["messages"]
+    assert "private" not in json.dumps(payload).lower()
 
 
 def test_other_participant_cannot_supersede_requester_resolution():

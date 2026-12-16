@@ -73,8 +73,14 @@ def staff_requester_product(question: str) -> str | None:
             r"\b(?:I|we)(?:['’]m|['’]re| am| are| have)?\s+"
             r"(?:(?:currently|still|now|already|just)\s+)?"
             r"(?:use|using|run|running|installed|updated|upgraded)\s+(?:to\s+)?$|"
-            r"\b(?:I|we)(?: have)?\s+(?:tried|attempted|created|accepted|opened|"
-            r"placed|made|sent|received)\b[^;.!?]*\b(?:in|on|using)\s+$|"
+            # A communication about an app is not evidence of using it.
+            r"\b(?:I|we)(?: have)?\s+"
+            r"(?:(?:tried|attempted) to (?:accept|create|open|place|take|make|send)|"
+            r"created|accepted|opened|placed|took|made|sent|received)\s+"
+            r"(?:(?:a|an|the|my|our|new|buy|sell|payment|bank)\s+){0,4}"
+            r"(?:offer|trade|account|wallet|payment|transfer|transaction|deposit|"
+            r"withdrawal|ticket|dispute|BTC|BSQ)\s+"
+            r"(?:to (?:buy|sell) (?:bitcoin|btc|bsq)\s+)?(?:in|on|using)\s+$|"
             r"^\s*(?:how|what|where|when|why|which)\b[^;.!?]*\b(?:in|on|using)\s+$)",
             prefix,
             re.I,
@@ -113,30 +119,23 @@ def staff_requester_version(question: str) -> str | None:
             re.I,
         ):
             continue
-        if not (
-            re.search(
-                r"\b(?:I|we)(?:['’]m|['’]re| am| are| have)?\s+"
-                r"(?:(?:currently|still|now|already|just)\s+)?"
-                r"(?:use|using|run|running|installed|updated to|upgraded to)\b|"
-                r"\b(?:my|our)\s+(?:installed |current )?(?:bisq|version)\b|"
-                r"^\s*(?:(?:using|running|on)\s+)?bisq[ _-]?(?:1|2|easy)\b",
-                clause,
-                re.I,
-            )
+        # Bind the release directly to the declaration. An unrelated version
+        # later in the same clause may belong to another person or application.
+        for declaration in re.finditer(
+            r"(?:\b(?:I|we)(?:['’]m|['’]re| am| are| have)?\s+"
+            r"(?:(?:currently|still|now|already|just)\s+)?"
+            r"(?:use|using|run|running|installed|updated to|upgraded to)\s+"
+            r"(?:bisq(?:[ _-]?(?:1|2|easy))?\s+)?|"
+            r"\b(?:my|our)\s+(?:installed |current )?"
+            r"(?:bisq(?:[ _-]?(?:1|2|easy))?\s+|(?=version\b))|"
+            r"^\s*(?:(?:using|running|on)\s+)?bisq[ _-]?(?:1|2|easy)\s+)"
+            r"(?:version\s+)?(?:is\s+)?(?P<release>v?\d[\w.+-]*)",
+            clause,
+            re.I,
         ):
-            continue
-        # Reuse exact semantic-version validation after normalizing the accepted
-        # current-release declaration, without enabling general version inference.
-        version = explicit_user_version(
-            re.sub(
-                r"\b(?:updated|upgraded)\s+to\s+(?!version\b)",
-                "version ",
-                clause,
-                flags=re.I,
-            )
-        )
-        if version:
-            versions.add(version)
+            version = explicit_user_version("version " + declaration["release"])
+            if version:
+                versions.add(version)
     return versions.pop() if len(versions) == 1 else None
 
 
@@ -179,7 +178,19 @@ def source_applicability(
     declared = _PRODUCTS.get(str(protocol or "").lower())
     text = source.title + "\n" + source.content
     named = _named_products(text)
-    excluded = _excluded_products(text)
+    # A local restriction on one step does not invalidate alternative steps.
+    # Preserve the complete body in the prompt, including local exceptions.
+    excluded = set(_excluded_products(source.title))
+    for match in re.finditer(
+        r"(?:^\s*(?:#+\s*)?(?:scope:\s*)?|"
+        r"\b(?:this (?:article|document|page|guide|procedure|faq|section)|"
+        r"these instructions)\s+(?:(?:is|are)\s+)?)"
+        r"((?:not (?:for|applicable to)|does not apply to)\s+"
+        r"bisq[ _-]?(?:1|2|easy))\b",
+        source.content,
+        re.I | re.M,
+    ):
+        excluded.update(_named_products(match.group(1)))
     # A product mention in prose may be an exclusion or comparison. Only a
     # product-specific title or a leading explicit scope label supplies scope.
     title_scope = _source_title_product(source.title)
@@ -206,7 +217,7 @@ def source_applicability(
         "declared_protocol": protocol,
         "declared_product": declared,
         "explicitly_named_products": named,
-        "explicitly_excluded_products": excluded,
+        "explicitly_excluded_products": sorted(excluded),
         "explicit_text_scope": single_named,
         "requester_explicit_product": product,
         "eligible_for_reply": not reasons,

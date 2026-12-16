@@ -98,6 +98,8 @@ def test_representable_rate_and_runtime_policy_are_pinned(tmp_path):
     replay.prepare(args)
     plan = json.loads((args.output / "plan.json").read_text())
     assert "prompts/runtime_policy.py" in plan["code_sha256"]
+    assert "models/staff_validation.py" in plan["code_sha256"]
+    assert "channels/staff_assist/context_feedback.py" in plan["code_sha256"]
 
 
 def test_manifest_is_parsed_from_the_single_approved_read(tmp_path, monkeypatch):
@@ -601,6 +603,8 @@ def test_execution_instantiates_only_the_captured_approved_ledger(
     args, _, _ = asyncio.run(make_parent(tmp_path))
     result = recovery.prepare(args)
     expected = (args.output / "prepared-state.db").read_bytes()
+    expected_state = json.loads((args.output / "continuation-state.json").read_bytes())
+    expected_gate = json.loads((args.output / "reconciled-gate.json").read_bytes())
     original = recovery.approved_manifest
 
     def replace_after_approval(*values):
@@ -615,8 +619,16 @@ def test_execution_instantiates_only_the_captured_approved_ledger(
         pass
 
     def verify_before_client(**kwargs):
-        assert (args.output / "execution" / "replay.db").read_bytes() == expected
+        output = args.output / "execution"
+        assert (output / "replay.db").read_bytes() == expected
+        assert replay.read_jsonl(output / "gates.jsonl")[-1] == expected_gate
+        return NS(close=lambda: None)
+
+    async def verify_before_replay(*args, continuation):
+        assert continuation == expected_state
         raise StopBeforeProvider
+
+    monkeypatch.setattr(recovery, "replay", verify_before_replay)
 
     monkeypatch.setattr(recovery, "approved_manifest", replace_after_approval)
     monkeypatch.setattr(openai, "OpenAI", verify_before_client)
@@ -629,3 +641,64 @@ def test_execution_instantiates_only_the_captured_approved_ledger(
                 manifest=args.output / "manifest.json",
             )
         )
+
+
+def test_prepare_refuses_restored_parent_with_identical_receipts(tmp_path, monkeypatch):
+    args, _, _ = asyncio.run(make_parent(tmp_path))
+    original = recovery.reconcile_saved_gate
+
+    async def restore_parent(database, parent):
+        linkage = await original(database, parent)
+        database.write_bytes(parent["buffers"]["replay.db"])
+        return linkage
+
+    monkeypatch.setattr(recovery, "reconcile_saved_gate", restore_parent)
+    with pytest.raises(ValueError, match="saved gate recovery"):
+        recovery.prepare(args)
+    assert not (args.output / "manifest.json").exists()
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "prepared-state.db",
+        "continuation-state.json",
+        "reconciled-gate.json",
+        "extra.json",
+    ],
+)
+def test_incomplete_or_extra_prepared_records_do_not_consume_claim(tmp_path, name):
+    args, _, _ = asyncio.run(make_parent(tmp_path))
+    recovery.prepare(args)
+    path = args.output / "manifest.json"
+    manifest = json.loads(path.read_bytes())
+    pins = manifest["prepared_pins"]
+    if name in pins:
+        del pins[name]
+    else:
+        pins[name] = pins["reconciled-gate.json"]
+    path.write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match="Prepared continuation file set"):
+        recovery.execute(
+            NS(
+                owner_approved=True,
+                approve_manifest_sha256=replay.digest_bytes(path.read_bytes()),
+                manifest=path,
+            )
+        )
+    assert not Path(manifest["continuation_claim"]).exists()
+    assert not (args.output / "execution").exists()
+
+
+def test_approved_prepared_gate_must_agree_with_state_and_database(tmp_path):
+    args, _, _ = asyncio.run(make_parent(tmp_path))
+    recovery.prepare(args)
+    path = args.output / "manifest.json"
+    manifest = json.loads(path.read_bytes())
+    gate = args.output / "reconciled-gate.json"
+    gate.write_text("{}")
+    manifest["prepared_pins"]["reconciled-gate.json"] = recovery.file_pin(gate)
+    path.write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match="saved gate history"):
+        recovery.approved_manifest(path, replay.digest_bytes(path.read_bytes()))
+    assert not Path(manifest["continuation_claim"]).exists()

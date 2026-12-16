@@ -267,6 +267,70 @@ class DocumentRetriever:
             return None
         return " ".join(phrase.casefold().split())
 
+    def _staff_support_guide(self, query: str) -> RetrievedDocument | None:
+        """Recover one general guide when trade details obscure the support issue.
+
+        Search the current index by topic, never by requester identifiers. Sparse
+        hits are candidates only; the resolver still checks source applicability.
+        """
+        if re.search(
+            r"\b(?:installer|installation|download|binary|executable|msi)\b",
+            query,
+            re.I,
+        ) and re.search(
+            r"\b(?:quarantin\w*|block(?:ed|ing)|flagged|untrusted|signature|verify|tamper\w*|malware)\b",
+            query,
+            re.I,
+        ):
+            terms = "signature files installer"
+            title = r"\b(?:install\w*|download\w*|verification)\b"
+            passage = r"\b(?:signatures?|signed)\b"
+        elif re.search(r"\bmediator\b", query, re.I) and re.search(
+            r"\b(?:contact|find|reach|unresponsive|silent|waiting|no (?:response|reply)|"
+            r"(?:not|never|neither|hasn['’]t|isn['’]t)\b.{0,80}\b(?:repl\w*|respond\w*|answer\w*))\b",
+            query,
+            re.I,
+        ):
+            terms = "get in touch mediator chat"
+            title = r"\b(?:mediation|mediator)\b"
+            passage = r"\b(?:contact|get in touch|reach)\b.{0,80}\bmediator\b"
+        else:
+            return None
+
+        sparse = getattr(self.retriever, "retrieve_hybrid", None)
+        if not callable(sparse):
+            return None
+        try:
+            candidates = sparse(
+                terms,
+                k=5,
+                semantic_weight=0.0,
+                keyword_weight=1.0,
+                filter_dict={"type": "wiki", "protocol": "all"},
+            )
+            for hit in candidates[:5]:
+                meta = hit.metadata
+                if (
+                    meta.get("type") == "wiki"
+                    and meta.get("protocol") == "all"
+                    and not meta.get("private")
+                    and meta.get("public") is not False
+                    and meta.get("audience") in (None, "public")
+                    and re.search(title, hit.title, re.I)
+                    and re.search(passage, hit.content, re.I)
+                ):
+                    # A topic-only sparse score is not a full-query confidence.
+                    metadata = dict(meta)
+                    metadata.pop("_absolute_similarity_score", None)
+                    metadata.pop("_relative_rank_score", None)
+                    metadata["_score_type"] = "keyword_only"
+                    return RetrievedDocument(
+                        content=hit.content, metadata=metadata, id=hit.id
+                    )
+        except Exception:
+            logger.warning("Staff guide lookup unavailable; keeping baseline results")
+        return None
+
     def _retrieve_primary_scope(
         self, query: str, *, k: int, protocol: str, with_scores: bool
     ) -> List[RetrievedDocument]:
@@ -942,6 +1006,19 @@ class DocumentRetriever:
                 seen.add(key)
                 unique_docs.append(doc)
                 retrieval_scores.append(self._clamp_unit_interval(float(score)))
+
+        if unique_docs and require_reranker_success and not detect_from_query:
+            guide = self._staff_support_guide(query)
+            if guide and self._dedupe_key_from_retrieved(guide) not in seen:
+                # Keep the primary hit and all original scores. Let the normal
+                # reranker reorder the expanded set when available.
+                candidate = _lc_with_retrieval_metadata(
+                    guide, retrieval_score=0.0, absolute_score=None, retrieval_rank=1
+                )
+                unique_docs.insert(1, candidate)
+                retrieval_scores.insert(1, 0.0)
+                for rank, doc in enumerate(unique_docs):
+                    doc.metadata["_retrieval_rank"] = rank
 
         if unique_docs:
             absolute_lookup = _absolute_scores(k=max(len(unique_docs), 10))

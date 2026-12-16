@@ -40,7 +40,10 @@ from app.channels.staff_assist.context_conversation import (
     conversation_turn,
     selected_staff_request,
 )
-from app.channels.staff_assist.context_feedback import STAFF_CONTEXT_VERDICT_HINT
+from app.channels.staff_assist.context_feedback import (
+    STAFF_CONTEXT_VERDICT_HINT,
+    ContextFeedbackStore,
+)
 from app.channels.staff_assist.context_gate import (
     RequestAdmissionService,
     RequestGateError,
@@ -219,6 +222,37 @@ def _staff_activity_metadata(
     }
 
 
+_MODERATION_HANDOFF = (
+    "Ask a moderator to review the request privately. Do not identify anyone "
+    "or share personal information in the room."
+)
+
+
+def _review_handoff(question: str, *, at_risk: bool) -> str:
+    """Fixed Admin-only checks for withheld drafts. Never echo user or model text."""
+    if not at_risk:
+        return ""
+    if re.search(
+        r"\b(?:seed (?:words?|phrase)|private keys?|impersonat\w*|scam)\b",
+        question,
+        re.I,
+    ):
+        return (
+            "Flag possible impersonation for moderator review. Remind the requester "
+            "never to share recovery words or private keys. Do not request them as evidence."
+        )
+    if re.search(r"\b(?:disputes?|mediat\w*|arbitrat\w*)\b", question, re.I):
+        return (
+            "Check whether the requester can open the trade and read any dispute notice. "
+            "If the app is inaccessible, verify the official support route for their "
+            "version. Do not infer the cause or promise an outcome."
+        )
+    return (
+        "Confirm the application, trade status and expected result without asking "
+        "for private details. Verify the discrepancy before suggesting any funds movement."
+    )
+
+
 class ContextReviewStore:
     """Atomic claims and snapshots alongside the existing escalation records."""
 
@@ -357,6 +391,11 @@ class MatrixContextRuntime:
                 break  # Leave excess work eligible for the next scan.
             if snapshot.room_id in rooms:
                 await self._start_conversation_worker(snapshot.case_id, channel)
+        # A receipt is durable even if shutdown or a storage outage interrupted
+        # feedback projection. Repair only this trial, without replaying delivery.
+        feedback = ContextFeedbackStore(coordinator.db_path)
+        for case_id in await feedback.pending_reconciliations(self._trial.trial_id):
+            await self._reconcile_note_answers(case_id)
 
     def _schedule_expiry(self) -> None:
         if self._trial and (self._expiry_task is None or self._expiry_task.done()):
@@ -1020,7 +1059,7 @@ class MatrixContextRuntime:
                     }
                 )
                 self._request_snapshots[case_id] = snapshot
-                await self._prepare_and_publish(
+                delivered = await self._prepare_and_publish(
                     incoming, channel, case_id, store, request.question, policy
                 )
                 await coordinator.record_withheld(snapshot)
@@ -1032,6 +1071,9 @@ class MatrixContextRuntime:
                 claimed = None
                 if self._request_snapshots.get(case_id) is snapshot:
                     self._request_snapshots.pop(case_id, None)
+                if delivered:
+                    # Cancellation of feedback work must never undo a settled send.
+                    await self._reconcile_note_answers(case_id)
         except asyncio.CancelledError:
             if claimed is not None:
                 await coordinator.finish(claimed, uncertain=True)
@@ -1123,8 +1165,8 @@ class MatrixContextRuntime:
                     "staff_update_delivery"
                 ),
                 staff_note_history=history,
+                staff_feedback_pending=True,
             )
-            await self._reconcile_note_answers(case_id)
             if incoming.channel_metadata.get("conversation_snapshot"):
                 await self._conversation_coordinator().record_delivery(
                     incoming.channel_metadata["conversation_snapshot"]
@@ -1456,7 +1498,7 @@ class MatrixContextRuntime:
                         },
                     }
                 )
-            await self._prepare_and_publish(
+            delivered = await self._prepare_and_publish(
                 incoming, channel, case_id, store, question, policy_service
             )
         except PublicationSuppressed as exc:
@@ -1480,6 +1522,9 @@ class MatrixContextRuntime:
             await store.update(
                 case_id, status="needs_human", reason="context_processing_failed"
             )
+        else:
+            if delivered:
+                await self._reconcile_note_answers(case_id)
 
     async def _prepare_and_publish(
         self,
@@ -1528,6 +1573,7 @@ class MatrixContextRuntime:
                 case_id,
                 status="needs_human",
                 reason="moderation_review_required",
+                staff_note=_MODERATION_HANDOFF,
                 model_called=False,
                 model_call_status="not_started",
             )
@@ -1541,6 +1587,7 @@ class MatrixContextRuntime:
                 case_id,
                 status="needs_human",
                 reason="moderation_review_required",
+                staff_note=_MODERATION_HANDOFF,
                 model_called=False,
                 model_call_status="not_started",
                 moderation_context_snapshot=[
@@ -1562,7 +1609,10 @@ class MatrixContextRuntime:
         retriever = rag.document_retriever
         if retriever is None or rag.llm is None:
             await store.update(
-                case_id, status="needs_human", reason="generation_unavailable"
+                case_id,
+                status="needs_human",
+                reason="generation_unavailable",
+                staff_note=_review_handoff(question, at_risk=money_at_risk),
             )
             return False
         spend_bounded = self._trial is not None and self._trial.spend_bounded
@@ -1846,7 +1896,12 @@ class MatrixContextRuntime:
             conversation_coverage=request.conversation_coverage.model_dump(),
         )
         if not preview.rendered_note:
-            # Model silence is not evidence the customer's issue was resolved.
+            # Keep review guidance separate from the model decision, proposed
+            # reply and published note. Deliberate silence needs no intervention.
+            if preview.decision.reason not in {"not_request", "already_answered"}:
+                versions["staff_note"] = _review_handoff(
+                    question, at_risk=preview.money_at_risk
+                )
             await store.update(
                 case_id,
                 status="needs_human",
@@ -2066,8 +2121,8 @@ class MatrixContextRuntime:
                 reason="staff_context_delivered",
                 staff_note_event_id=note_id,
                 staff_note_history=history,
+                staff_feedback_pending=True,
             )
-            await self._reconcile_note_answers(case_id)
             if incoming.channel_metadata.get("conversation_snapshot"):
                 await self._conversation_coordinator().record_delivery(
                     incoming.channel_metadata["conversation_snapshot"]
@@ -2088,10 +2143,8 @@ class MatrixContextRuntime:
 
     async def _reconcile_note_answers(self, case_id: int) -> None:
         """Join early explicit Staff replies after the note receipt is durable."""
-        from app.channels.staff_assist.context_feedback import ContextFeedbackStore
-
-        service = self.runtime.resolve_optional("escalation_service")
         try:
+            service = self.runtime.resolve_optional("escalation_service")
             await ContextFeedbackStore(service.repository.db_path).reconcile_answers(
                 case_id
             )

@@ -42,7 +42,9 @@ case "$action" in
     candidate-config)
         test "$#" -eq 1
         candidate_compose=$1
-        test -f "$candidate_compose" && test ! -L "$candidate_compose"
+        if [ ! -f "$candidate_compose" ] || [ -L "$candidate_compose" ]; then
+            exit 2
+        fi
         case "$candidate_compose" in /*/docker/docker-compose.yml) ;; *) exit 2;; esac
         # CWD, env file, relative mounts, build contexts, and any preserved
         # override all resolve exactly as they will after source publication.

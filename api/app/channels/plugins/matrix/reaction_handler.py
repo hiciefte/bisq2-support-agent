@@ -84,6 +84,9 @@ class MatrixReactionHandler(ReactionHandlerBase):
         self._reaction_to_sender: OrderedDict[str, str] = OrderedDict()
         # Track reaction_event_id -> reaction key for redaction (bounded)
         self._reaction_to_key: OrderedDict[str, str] = OrderedDict()
+        # A failed write must not become a fresh Matrix operation. Retain only
+        # room/event references while this listener is alive.
+        self._pending_redactions: OrderedDict[tuple[str, str], None] = OrderedDict()
 
     async def start_listening(self) -> None:
         """Register nio callbacks for m.reaction and m.room.redaction events."""
@@ -210,6 +213,22 @@ class MatrixReactionHandler(ReactionHandlerBase):
         path = getattr(getattr(service, "repository", None), "db_path", None)
         return ContextFeedbackStore(path) if isinstance(path, str) and path else None
 
+    async def _recover_redactions(
+        self, store: ContextFeedbackStore, room_id: str
+    ) -> None:
+        """Retry one pending projection on subsequent Staff feedback, never a send."""
+        pending = next(
+            (key for key in self._pending_redactions if key[0] == room_id), None
+        )
+        if pending is None:
+            return
+        try:
+            await store.redact_verdict(*pending)
+        except Exception:
+            self._logger.warning("Staff redaction projection still pending")
+        else:
+            self._pending_redactions.pop(pending, None)
+
     async def _handle_context_verdict(self, *, room_id: str, event: Any) -> bool:
         if not is_context_feedback_room(
             getattr(self.runtime, "settings", None), room_id
@@ -232,6 +251,7 @@ class MatrixReactionHandler(ReactionHandlerBase):
         store = self._context_feedback_store()
         if store is None or not await store.has_note(room_id, target):
             return False
+        await self._recover_redactions(store, room_id)
         # All reactions on these notes are internal, including unknown emojis
         # and untrusted senders. Never fall through to feedback/learning/send.
         sender = str(getattr(event, "sender", "") or "")
@@ -294,6 +314,7 @@ class MatrixReactionHandler(ReactionHandlerBase):
         store = self._context_feedback_store()
         if store is None:
             return False
+        await self._recover_redactions(store, room_id)
         reply_to = relation.get("m.in_reply_to", {})
         return await store.record_answer(
             room_id=room_id,
@@ -766,12 +787,19 @@ class MatrixReactionHandler(ReactionHandlerBase):
             if store is not None and self._is_staff_sender(
                 str(getattr(event, "sender", "") or "")
             ):
+                await self._recover_redactions(store, room_id)
+                key = (room_id, redacts)
+                self._pending_redactions[key] = None
+                if len(self._pending_redactions) > self._MAX_TRACKED_REACTIONS:
+                    self._pending_redactions.popitem(last=False)
+                    self._logger.error("Staff redaction recovery capacity exceeded")
                 try:
                     # Idempotent local projection only: no Matrix read/send or
                     # delivery retry. Bound transient SQLite retries to three.
                     for attempt in range(3):
                         try:
                             await store.redact_verdict(room_id, redacts)
+                            self._pending_redactions.pop(key, None)
                             break
                         except sqlite3.OperationalError:
                             if attempt == 2:

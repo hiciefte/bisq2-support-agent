@@ -45,7 +45,7 @@ STAFF_QUALITY_WORKFLOW = ".github/workflows/ci.yml"
 # Only the reviewed addition of the two offline Staff rollout rehearsals.
 STAFF_QUALITY_WORKFLOW_SHA256 = (
     "ddb169e8937d92c37933286a73ab0d468247047ce2af339502824bbd618b54f7",
-    "55977306e317b37d8a32377655207c437e22b189a539210c8ce8f52941734c5f",
+    "a0aa58ca92468d8c69cb90a3c3f249c348910773a4424b74cd75fc856fd9eae2",
 )
 
 # These modules run in the API image's wiki ingestion path. This exact exception

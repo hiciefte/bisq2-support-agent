@@ -682,6 +682,25 @@ class StaffConversationCoordinator:
                     and item["timestamp_ms"] >= started_at
                     and item["event_id"] in native_ids
                 ]
+                # Save exclusions before trimming. A peer and even its edit
+                # can disappear from the window while the previous draft
+                # still references them. Do not retain unrelated room IDs.
+                previous = metadata.get("conversation_generated_snapshot") or {}
+                aliases_by_edit = metadata.get("conversation_generated_edits", {})
+                blocked = self._excluded_event_ids(
+                    {**metadata, "conversation_exchange": exchange}, now_ms=now_ms
+                )
+                blocked.update(
+                    edit
+                    for edit, original in aliases_by_edit.items()
+                    if original in blocked
+                )
+                reusable = {
+                    item["event_id"]
+                    for item in [*exchange, *previous.get("messages", []), *pending]
+                }
+                persisted = set(metadata.get("conversation_invalidated_event_ids", []))
+                persisted.update(blocked & reusable)
                 # Required requester/member turns survive neighborhood trimming.
                 required = {item["event_id"] for item in members}
                 optional = [
@@ -699,6 +718,7 @@ class StaffConversationCoordinator:
                     aliases.setdefault(item["sender_id"], f"participant-{len(aliases)}")
                 changes: dict[str, Any] = {
                     "conversation_exchange": exchange,
+                    "conversation_invalidated_event_ids": sorted(persisted),
                     "incident_messages": members,
                     "conversation_speaker_aliases": aliases,
                 }
@@ -1590,6 +1610,11 @@ class StaffConversationCoordinator:
                 or (presented and getattr(preview, "rendered_note", None))
             ),
             conversation_generated_revision=snapshot.revision,
+            conversation_generated_edits={
+                turn.event_id: turn.replaces_event_id
+                for turn in snapshot.turns
+                if turn.event_id in selected and turn.replaces_event_id
+            },
             conversation_generated_snapshot={
                 "observed_at_ms": snapshot.observed_at_ms,
                 "messages": [

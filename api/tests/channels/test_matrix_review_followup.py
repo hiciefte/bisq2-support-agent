@@ -85,6 +85,16 @@ async def test_persistent_redaction_failure_is_bounded_and_ordinary_revocation_i
     )
     assert store.redact_verdict.await_count == 3
     processor.revoke_reaction.assert_awaited_once()
+    store.redact_verdict.side_effect = None
+    await handler._on_redaction_event(
+        NS(room_id=ROOM), NS(redacts="$another", sender=STAFF)
+    )
+    assert [call.args for call in store.redact_verdict.await_args_list[3:]] == [
+        (ROOM, "$reaction"),
+        (ROOM, "$another"),
+    ]
+    assert not handler._pending_redactions
+    processor.revoke_reaction.assert_awaited_once()
     await client.close()
 
 

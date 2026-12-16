@@ -202,7 +202,7 @@ STAFF_QUALITY_LEGACY_ANSWER_DDL = STAFF_QUALITY_LEDGER_DDL[
 # SQL tokenization is used only to validate the explicitly allowed additions.
 # Catalog text for every preserved object is hashed exactly, including whitespace.
 _SCHEMA_TOKEN = re.compile(
-    r"--[^\n]*(?:\n|$)|/\*[\s\S]*?\*/|'(?:''|[^'])*'|\"(?:\"\"|[^\"])*\"|`(?:``|[^`])*`|\[[^\]]*\]|[A-Za-z_][A-Za-z_0-9]*|[0-9]+|[^\s]"
+    r"--[^\n]*(?:\n|$)|/\*[\s\S]*?\*/|'(?:''|[^'])*'|\"(?:\"\"|[^\"])*\"|`(?:``|[^`])*`|\[[^\]]*\]|[A-Za-z_][A-Za-z_0-9]*|[0-9]+|[^ \t\r\n\f]"
 )
 
 

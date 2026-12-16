@@ -135,8 +135,19 @@ class RequestGateService:
                     and not turn.is_bot
                     and not turn.non_text
                     and bool(turn.text.strip())
-                    and (turn.timestamp_ms, turn.event_id)
-                    > (resolution.timestamp_ms, resolution.event_id)
+                    and turn.event_id != resolution.event_id
+                    # Matrix event IDs are opaque. For simultaneous events only
+                    # a native reply proves that the confirmation came later.
+                    and (
+                        turn.timestamp_ms > resolution.timestamp_ms
+                        or (
+                            turn.timestamp_ms == resolution.timestamp_ms
+                            and (
+                                resolution.reply_to_event_id != turn.event_id
+                                or turn.reply_to_event_id == resolution.event_id
+                            )
+                        )
+                    )
                     and not obvious_acknowledgement(turn.text)
                     and not explicit_resolution(turn.text)
                     for turn in snapshot.turns

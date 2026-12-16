@@ -269,9 +269,10 @@ likewise differ only by the complete four-entry empty API bundle. Before the sou
 with the installed project directory, protected environment and preserved override.
 A configuration mismatch refuses publication while the installed source still
 points to the previous commit. The post-publication check remains a guard against
-concurrent drift: failure keeps the scheduler held and the failed receipt intact;
-read-only receipt/configuration reconciliation and separately reviewed recovery
-are required, never a retry of `publish_source` or an automatic scheduler resume.
+concurrent drift. Failure keeps the scheduler held. Inspect the durable phase
+intent and failed `publish_source.result.json` alongside the configuration.
+There is no success receipt for a failed phase. Recovery requires separate
+review. Do not retry `publish_source` or resume the scheduler automatically.
 Source publication proves `staff_quality_config_preserved=true`; it neither writes
 protected settings nor creates a trial descriptor or enables generation.
 
@@ -290,9 +291,10 @@ counts; they do not provide this schema comparison or full database byte equalit
 The existing empty answer-event ledger may also gain only the nullable
 `reply_to_event_id TEXT` column. Existing rows remain unknown; no historical
 reply-to association is inferred. Nonempty ledgers still refuse this source-only
-rollout. Preserved SQLite catalog SQL is compared byte for byte, including quoted
-identifier spaces and comment boundaries; only the validated verdict-column
-addition is removed from that comparison.
+rollout. The three reviewed ledger tables are checked separately for matching
+SQL tokens, emptiness and forward-only presence. For other preserved catalog
+objects the host compares SQL byte for byte, including quoted identifier spaces
+and comment boundaries, after removing only the validated verdict-column addition.
 
 The existing build and switch still use the preserved installed configuration.
 A later separately reviewed trial binding may configure the approved total/day

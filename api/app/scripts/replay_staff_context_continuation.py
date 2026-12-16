@@ -52,6 +52,11 @@ PARENT_FILES = (
 )
 
 
+PREPARED_FILES = {
+    "prepared-state.db",
+    "continuation-state.json",
+    "reconciled-gate.json",
+}
 OPTIONAL_EMPTY_LOGS = {"gates.jsonl", "drafts.jsonl"}
 
 
@@ -392,6 +397,34 @@ async def reconcile_saved_gate(
     return linkage
 
 
+def _verify_saved_gate(
+    image: bytes, linkage: dict[str, Any], parent: dict[str, Any]
+) -> None:
+    """Bind the recovered case to the captured ledger, even if spend is unchanged."""
+    failure = parent["failure"]
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.deserialize(image)
+        db.execute("PRAGMA query_only=ON")
+        row = db.execute(
+            "SELECT channel_metadata FROM escalations WHERE id=?",
+            (failure["case_id"],),
+        ).fetchone()
+    metadata = json.loads(row[0] or "{}") if row else {}
+    if (
+        metadata.get("conversation_delivery_uncertain") is not False
+        or metadata.get("conversation_running_revision") is not None
+        or metadata.get("conversation_gate_recovery") != linkage
+        or metadata.get("conversation_gate") != linkage.get("decision")
+        or metadata.get("conversation_last_gate_revision")
+        != metadata.get("conversation_revision")
+        or linkage.get("case_id") != failure["case_id"]
+        or linkage.get("snapshot_version") != parent["last_call"]["call_id"]
+        or linkage.get("parent_failure_sha256")
+        != parent["pins"]["failures.jsonl"]["sha256"]
+    ):
+        raise ValueError("Prepared database does not contain the saved gate recovery")
+
+
 def prepare(args: argparse.Namespace) -> dict[str, Any]:
     parent = validate_parent(
         args.parent_plan, args.parent_execution, args.original_code_root
@@ -407,6 +440,7 @@ def prepare(args: argparse.Namespace) -> dict[str, Any]:
     database_image = database.read_bytes()
     if receipts_from_bytes(database_image) != parent["receipts"]:
         raise ValueError("Offline reconciliation altered spend receipts")
+    _verify_saved_gate(database_image, linkage, parent)
     state = {
         "processed_event_count": parent["cursor"],
         "last_time": parent["result"]["chronological_coverage"][
@@ -510,8 +544,11 @@ def approved_manifest(
     if continuation_code_hashes() != manifest["code_sha256"]:
         raise ValueError("Continuation source changed")
     verify_pins(manifest["parent_pins"])
+    pins = manifest.get("prepared_pins")
+    if not isinstance(pins, dict) or set(pins) != PREPARED_FILES:
+        raise ValueError("Prepared continuation file set changed")
     prepared_buffers: dict[str, bytes] = {}
-    for name, pin in manifest["prepared_pins"].items():
+    for name, pin in pins.items():
         value = pinned_bytes(pin)
         if value is None:
             raise ValueError("Required prepared continuation record is absent")
@@ -555,6 +592,13 @@ def approved_manifest(
         != parent["result"]["chronological_coverage"]["last_processed_virtual_time_ms"]
     ):
         raise ValueError("Prepared state changed chronological boundary")
+    linkage = json.loads(prepared_buffers["reconciled-gate.json"])
+    if not isinstance(linkage, dict) or state.get("gates") != [
+        *parent["gates"],
+        linkage,
+    ]:
+        raise ValueError("Prepared state changed saved gate history")
+    _verify_saved_gate(prepared_buffers["prepared-state.db"], linkage, parent)
     parent["prepared_buffers"] = prepared_buffers
     return manifest, parent
 

@@ -28,6 +28,7 @@ from app.channels.staff_assist.staff_prompt import (
     STAFF_CONTEXT_PROMPT,
     SYNTHETIC_STAFF_EXAMPLES,
 )
+from app.models.staff_validation import StaffValidationDiagnostic
 from app.prompts.runtime_policy import SAFETY_REFLEX_WARNING, should_apply_safety_reflex
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -105,7 +106,7 @@ class StaffContextPreview(BaseModel):
     requires_review: Literal[True] = True
     model_called: bool = False
     usage: dict[str, Any] | None = None
-    validation_diagnostic: str | None = None
+    validation_diagnostic: StaffValidationDiagnostic | None = None
     rejected_draft: str | None = None
     knowledge_gap: str | None = None
     money_at_risk: bool = False
@@ -113,6 +114,31 @@ class StaffContextPreview(BaseModel):
     examples_sha256: str = ""
     source_applicability: dict[str, dict[str, Any]] = Field(default_factory=dict)
     public_citation_readiness: PublicCitationReadiness = "not_applicable"
+
+
+def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    # json.loads otherwise silently accepts conflicting actions or evidence.
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate JSON field")
+    return result
+
+
+def _schema_diagnostic(exc: ValidationError) -> StaffValidationDiagnostic:
+    # Field names (including extra keys) and validation messages are untrusted.
+    errors = exc.errors(include_url=False, include_context=False, include_input=False)
+    kind = errors[0]["type"] if errors else None
+    if kind == "missing":
+        return "missing_field"
+    if kind == "extra_forbidden":
+        return "unexpected_field"
+    if kind == "literal_error":
+        return "invalid_action"
+    if kind in {"string_too_long", "too_long"}:
+        return "field_too_long"
+    if kind in {"string_type", "list_type"}:
+        return "invalid_field_type"
+    return "invalid_schema"
 
 
 def _silence(reason: str, **kwargs: Any) -> StaffContextPreview:
@@ -216,10 +242,10 @@ def _unsafe_reply(text: str) -> bool:
                 re.I,
             ) and not _negated_timing_coordination(clause, match):
                 return True
-    for clause in re.split(r"(?<=[.!?;])\s+|\n", text):
+    for clause in re.split(r"(?<=[.!?;])\s+", " ".join(text.split())):
         for match in re.finditer(
-            r"\b(?:staff|(?:the |your )?mediator|we|I) "
-            r"(?:(?:has|have|already) (?:already )?)?"
+            r"\b(?:staff|(?:the |your )?mediator|we|I)(?:['’](?:ve|s))? "
+            r"(?:(?:has|have|had|already|just|now|since|\w+ly) ){0,5}"
             r"(?:acted|released|approved|processed|refunded|paid|contacted|resolved)\b",
             clause,
             re.I,
@@ -295,7 +321,7 @@ def _diagnostic_question(text: str) -> bool:
     )
     return not re.search(
         rf"^(?:please\s+)?{action}\b|"
-        rf"\b(?:can|could|would|will|should)\s+(?:the |my |your |a )?"
+        rf"\b(?:can|could|would|will|should)\s+(?:[\w-]+\s+){{0,6}}"
         rf"(?:wallet|funds|coins|btc|bsq|files|account)\s+(?:\w+ly\s+)?be\s+(?:\w+ly\s+)?"
         rf"(?:reset|restored|deleted|removed|replaced|sent|paid|transferred|swept)\b|"
         rf"\b(?:have you tried|why don['’]t you|what happens if you)\b|"
@@ -419,24 +445,29 @@ class StaffContextService:
             usage = usage.model_dump()
         if not isinstance(usage, dict):
             usage = None
-        diagnostic = "invalid_response"
+        diagnostic: StaffValidationDiagnostic = "invalid_response"
         try:
             if not isinstance(raw, str):
                 raise ValueError("response content must be text")
             diagnostic = "invalid_json"
-            decoded = json.loads(raw)
+            decoded = json.loads(raw, object_pairs_hook=_unique_object)
             diagnostic = "invalid_schema"
-            decision = StaffContextDecision.model_validate(decoded)
+            try:
+                decision = StaffContextDecision.model_validate(decoded)
+            except ValidationError as exc:
+                diagnostic = _schema_diagnostic(exc)
+                raise
             money_at_risk = money_at_risk or _money_at_risk_label(
                 decision.reply, decision.staff_note
             )
             common["money_at_risk"] = money_at_risk
             sources = {source.id for source in request.evidence}
-            diagnostic = "unknown_or_duplicate_sources"
-            if len(set(decision.source_ids)) != len(decision.source_ids) or any(
-                key not in sources for key in decision.source_ids
-            ):
-                raise ValueError("invalid source IDs")
+            diagnostic = "duplicate_source_ids"
+            if len(set(decision.source_ids)) != len(decision.source_ids):
+                raise ValueError("duplicate source IDs")
+            diagnostic = "unknown_source_ids"
+            if any(key not in sources for key in decision.source_ids):
+                raise ValueError("unknown source IDs")
             diagnostic = "inapplicable_source"
             if any(
                 not applicability[key]["eligible_for_reply"]
@@ -483,6 +514,7 @@ class StaffContextService:
                     raise ValueError("factual reply needs evidence")
             # Prose stays literal; menu paths, symbols and length are not rejection
             # reasons. Only vetted evidence supplies clickable citations.
+            diagnostic = "rendering_failed"
             warning = ""
             if (
                 should_apply_safety_reflex(request.question)
@@ -542,7 +574,7 @@ class StaffContextService:
                 source_applicability=applicability,
                 public_citation_readiness=citation_readiness,
             )
-        except (ValidationError, ValueError, TypeError, AttributeError):
+        except (ValidationError, ValueError, TypeError, AttributeError, RecursionError):
             # Preserve the exact model text in the private case, including invalid
             # JSON and over-limit schema fields. Never log it or post it to Matrix.
             return _silence(
