@@ -227,9 +227,16 @@ def test_chunk_rerank_context_and_staff_snapshot_preserve_source_attachment(
     bundle = asyncio.run(
         StaffEvidenceResolver().resolve(question="Bisq 1 wallet", documents=documents)
     )
-    assert len(bundle.evidence) == 2
-    # The actual runtime persists this model_dump as evidence_snapshot and sends
-    # the same request model to the staff model; raw evidence content stays raw.
+    # Keep the original article and its correction in the excluded snapshot.
+    # Only eligible sources belong in the request passed to the draft model.
+    assert [entry.title for entry in bundle.evidence] == ["SEPA"]
+    assert [entry.title for entry in bundle.excluded_evidence] == [
+        "Emergency Multisig payout tool"
+    ]
+    excluded = bundle.excluded_evidence[0].model_dump()
+    scope = excluded["provenance"]["staff_applicability"]
+    assert scope["eligible_for_reply"] is False
+    assert scope["blocked_reasons"] == ["superseded_private_key_guidance"]
     request = PublicContextRequest(
         question="Bisq 1 wallet",
         recent_messages=[],
@@ -237,7 +244,9 @@ def test_chunk_rerank_context_and_staff_snapshot_preserve_source_attachment(
         audience="staff_only",
     )
     snapshot = request.model_dump()["evidence"]
-    for evidence, document in zip(snapshot, documents, strict=True):
+    assert [entry["title"] for entry in snapshot] == ["SEPA"]
+    for evidence, document in zip([excluded, *snapshot], documents, strict=True):
+        assert evidence["title"] == document.metadata["title"]
         assert evidence["content"] == document.page_content
         provenance = evidence["provenance"]
         assert provenance["source_revision"] == document.metadata["source_revision"]

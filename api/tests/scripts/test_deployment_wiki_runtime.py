@@ -116,6 +116,7 @@ def test_wiki_classification_keeps_active_pilot_refusal(
     planner, backend = modules
     assert planner.classify_services(list(WIKI_MODULES)) == ["api"]
     host = backend.DeploymentHost.__new__(backend.DeploymentHost)
+    host.plan = {"schema": "deployment-plan-v3"}
     host.install = tmp_path
     data = tmp_path / "api/data"
     data.mkdir(parents=True)

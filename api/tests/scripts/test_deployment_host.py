@@ -323,6 +323,7 @@ def test_replacement_accepts_independent_bind_order_without_changing_snapshots(
     "binds",
     [
         ["fixture-a:/data", "fixture-b:/data/nested"],
+        ["fixture-z:/data", "fixture-a:/data/nested"],
         ["fixture-a:/data", "fixture-b:/data"],
         ["fixture-a:/", "fixture-b:/data"],
         ["fixture-a:/data/", "fixture-b:/other"],
@@ -1685,6 +1686,61 @@ def prepare_route_switch(host, module, protocol, monkeypatch):
         )
         save_receipt(host, module, protocol, phase, payload)
     return service, target, commands
+
+
+@pytest.mark.parametrize("host", [True, "distinct-relay"], indirect=True)
+def test_coupled_switch_accepts_only_relay_bind_permutation_once(
+    host, module, protocol, monkeypatch
+):
+    # Reproduce the observed two-entry relay permutation without private paths.
+    binds = ["/fixture/relay-state:/data:rw", "/fixture/relay-secrets:/run/secrets:ro"]
+    mounts = [
+        {"Source": "/fixture/relay-state", "Destination": "/data", "RW": True},
+        {
+            "Source": "/fixture/relay-secrets",
+            "Destination": "/run/secrets",
+            "RW": False,
+        },
+    ]
+    for relay in (
+        host.baseline["containers"]["matrix-alert-relay"],
+        host.fixture_state["matrix-alert-relay"],
+    ):
+        relay["HostConfig"]["Binds"] = copy.deepcopy(binds)
+        relay["Mounts"] = copy.deepcopy(mounts)
+    _, phase, commands = prepare_route_switch(host, module, protocol, monkeypatch)
+    shell = host._shell
+
+    def permute_relay(action, *args, **kwargs):
+        result = shell(action, *args, **kwargs)
+        if action == "switch":
+            relay = host.fixture_state["matrix-alert-relay"]
+            relay["HostConfig"]["Binds"].reverse()
+            relay["Mounts"].reverse()
+        return result
+
+    monkeypatch.setattr(host, "_shell", permute_relay)
+    payload = host.effect(phase, "f" * 64)
+    save_receipt(host, module, protocol, phase, payload)
+    assert set(payload["consumers"]) == {"api", "matrix-alert-relay"}
+    assert all(item["ready"] for item in payload["consumers"].values())
+    assert payload["nginx_routing_verified"] is True
+    assert (
+        host.fixture_state["matrix-alert-relay"]["HostConfig"]["Binds"] == binds[::-1]
+    )
+    switches = [args[1:] for action, args in host.fixture_calls if action == "switch"]
+    assert switches == [("api", "matrix-alert-relay")]
+    assert len([c for c in commands if c[-3:] == ["nginx", "-s", "reload"]]) == 1
+    assert any(c[-1] == "http://localhost:8000/ready" for c in commands)
+    assert host.fixture_state["scheduler"]["State"]["Paused"] is True
+    assert not list(host.root.glob("smoke_*.intent.json"))
+    assert not (host.root / "availability-recovery.intent.json").exists()
+    assert host.verify_preservation()["preserved"] is True
+    with pytest.raises(
+        module.JournalError, match="host_phase_order|host_phase_repeated"
+    ):
+        host.effect(phase, "e" * 64)
+    assert [action for action, _args in host.fixture_calls].count("switch") == 1
 
 
 @pytest.mark.parametrize("host", [False, "web-only"], indirect=True)
