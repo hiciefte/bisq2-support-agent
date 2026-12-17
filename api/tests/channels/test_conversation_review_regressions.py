@@ -343,14 +343,24 @@ async def test_note_history_always_has_acknowledgement_time(runtime_case):
     assert history[0]["acknowledged_at_ms"] > 0
 
 
-async def test_pii_in_public_citation_blocks_complete_outbound_note(runtime_case):
+@pytest.mark.parametrize(
+    "article, reason",
+    [
+        ("Dispute_resolution", "context_pii_detected"),
+        # The superseded payout page is excluded before the citation check.
+        ("Mediation", "invalid_model_output"),
+    ],
+)
+async def test_pii_in_public_citation_blocks_complete_outbound_note(
+    runtime_case, article, reason
+):
     from tests.channels.test_context_runtime_integration import public_doc
 
     document = public_doc()
-    document.metadata["url"] = "https://bisq.wiki/Mediation?contact=person@example.org"
+    document.metadata["url"] = f"https://bisq.wiki/{article}?contact=person@example.org"
     runtime_case.retrieve.return_value = ([document], [0.9])
     current = await setup(runtime_case, [gate(["$source"]), draft()])
-    assert current.channel_metadata["context_reason"] == "context_pii_detected"
+    assert current.channel_metadata["context_reason"] == reason
     assert current.channel_metadata["context_status"] == "needs_human"
     runtime_case.sender.assert_not_awaited()
 

@@ -12,6 +12,7 @@ from urllib.parse import quote
 
 from app.channels.staff_assist.context_feedback import STAFF_CONTEXT_VERDICT_HINT
 from app.channels.staff_assist.evidence_applicability import (
+    has_unsafe_payout_reference,
     source_applicability,
     staff_requester_product,
 )
@@ -438,6 +439,7 @@ def _citations(source_ids: list[str], evidence: list[ContextEvidence]) -> str:
             for key in source_ids
             if sources[key].kind == "llm_wiki"
             for ref in sources[key].source_refs
+            if not has_unsafe_payout_reference(ref)
         ]
     )
     if guides:

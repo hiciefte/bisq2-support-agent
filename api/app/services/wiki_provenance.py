@@ -45,6 +45,15 @@ def _reviewed_notices() -> dict[str, list[dict[str, Any]]]:
     return by_title
 
 
+def wiki_titles_for_notice(notice_id: str) -> frozenset[str]:
+    """Return reviewed article titles without exposing mutable source notices."""
+    return frozenset(
+        title
+        for title, notices in _reviewed_notices().items()
+        if any(notice["id"] == notice_id for notice in notices)
+    )
+
+
 def wiki_source_provenance(metadata: dict[str, Any]) -> dict[str, Any]:
     """Return only source fields and dated annotations for this exact wiki title."""
     if metadata.get("type") != "wiki":

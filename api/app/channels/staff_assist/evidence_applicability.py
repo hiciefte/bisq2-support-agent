@@ -8,9 +8,11 @@ from __future__ import annotations
 
 import re
 from typing import Any
+from urllib.parse import unquote, urlsplit
 
 from app.channels.staff_assist.public_context import ContextEvidence
 from app.services.rag.code_evidence import explicit_product, explicit_user_version
+from app.services.wiki_provenance import wiki_titles_for_notice
 
 _PRODUCTS = {
     "bisq1": "bisq1",
@@ -170,6 +172,33 @@ def _named_products(text: str) -> list[str]:
     return named
 
 
+_PAYOUT_NOTICE = "local-signing-not-private-key-collection"
+
+
+def has_unsafe_payout_reference(url: str) -> bool:
+    """A bare link loses the reviewed correction attached to a wiki excerpt."""
+    try:
+        page = urlsplit(url)
+        if page.hostname != "bisq.wiki":
+            return False
+    except ValueError:
+        return True
+    slug = unquote(page.path).strip("/").rsplit("/", 1)[-1]
+    normalized = re.sub(r"[-_ ]+", " ", slug).casefold()
+    return any(
+        normalized == title.casefold()
+        for title in wiki_titles_for_notice(_PAYOUT_NOTICE)
+    )
+
+
+def _has_payout_notice(provenance: dict[str, Any]) -> bool:
+    notices = provenance.get("source_notices")
+    return isinstance(notices, list) and any(
+        isinstance(notice, dict) and notice.get("id") == _PAYOUT_NOTICE
+        for notice in notices
+    )
+
+
 def source_applicability(
     source: ContextEvidence, *, product: str | None = None
 ) -> dict[str, Any]:
@@ -200,6 +229,14 @@ def source_applicability(
     body_scope = _source_title_product(label.group(1)) if label else None
     single_named = title_scope or body_scope
     reasons = []
+    if has_unsafe_payout_reference(source.url or "") or (
+        source.kind == "wiki"
+        and (
+            _has_payout_notice(source.provenance)
+            or source.title in wiki_titles_for_notice(_PAYOUT_NOTICE)
+        )
+    ):
+        reasons.append("superseded_private_key_guidance")
     if title_scope and body_scope and title_scope != body_scope:
         reasons.append("source_explicit_scope_conflict")
     if declared and any(

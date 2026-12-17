@@ -294,3 +294,55 @@ def test_public_link_readiness_does_not_claim_live_verification():
         preview.source_applicability["reference"]["public_citation"]
         == "vetted_url_not_live_checked"
     )
+
+
+@pytest.mark.parametrize(
+    "updates",
+    [
+        {"title": "Mediation"},
+        {"url": "https://bisq.wiki/wiki/mediation/"},
+        {"url": "https://bisq.wiki/Mediator#Duties"},
+        {"url": "https://bisq.wiki/Manual_payout"},
+        {"url": "https://bisq.wiki/wiki/emergency-multisig-payout-tool/"},
+        {
+            "provenance": {
+                "source_notices": [{"id": "local-signing-not-private-key-collection"}]
+            }
+        },
+    ],
+)
+def test_superseded_key_guidance_stays_out_of_generation_and_citations(updates):
+    llm = model()
+    preview = StaffContextService(llm).preview(
+        StaffContextRequest(
+            question="What happened to the payout?", evidence=[source(**updates)]
+        )
+    )
+    assert json.loads(llm.invoke.call_args.args[0])["evidence"] == []
+    assert preview.validation_diagnostic == "inapplicable_source"
+    assert not preview.rendered_note
+    assert preview.source_applicability["reference"]["blocked_reasons"] == [
+        "superseded_private_key_guidance"
+    ]
+
+
+def test_private_guide_keeps_contact_link_without_historical_payout_link():
+    guide = StaffEvidence(
+        id="reference",
+        kind="llm_wiki",
+        title="Dispute help",
+        content="Ask about the existing dispute in the trade.",
+        source_refs=[
+            "https://bisq.wiki/wiki/mediation/",
+            "https://bisq.wiki/wiki/finding-your-mediator/",
+        ],
+    )
+    llm = model(
+        reply="Is the payout confirmed on-chain? Check in the existing dispute."
+    )
+    preview = StaffContextService(llm).preview(
+        StaffContextRequest(question="What happened to my payout?", evidence=[guide])
+    )
+    assert "finding-your-mediator" in preview.rendered_note
+    assert "/mediation/" not in preview.rendered_note
+    assert "confirmed on-chain?" in preview.decision.reply
