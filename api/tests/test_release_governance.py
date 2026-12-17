@@ -25,9 +25,9 @@ SINGLE_OPERATOR_RUNBOOK = (
 )
 DIGEST_REF_PATTERN = re.compile(r"^\S+@sha256:[0-9a-f]{64}$")
 WEB_RUNTIME_PACKAGES = {
-    "busybox=1.37.0-r33",
-    "busybox-binsh=1.37.0-r33",
-    "ssl_client=1.37.0-r33",
+    "busybox=1.37.0-r34",
+    "busybox-binsh=1.37.0-r34",
+    "ssl_client=1.37.0-r34",
     "libcrypto3=3.5.10-r0",
     "libssl3=3.5.10-r0",
     "musl=1.2.5-r24",

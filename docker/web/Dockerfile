@@ -47,9 +47,9 @@ WORKDIR /app
 
 # Upgrade vulnerable packages from the pinned Alpine release to exact fixed versions.
 RUN apk add --no-cache \
-  busybox=1.37.0-r33 \
-  busybox-binsh=1.37.0-r33 \
-  ssl_client=1.37.0-r33 \
+  busybox=1.37.0-r34 \
+  busybox-binsh=1.37.0-r34 \
+  ssl_client=1.37.0-r34 \
   libcrypto3=3.5.10-r0 \
   libssl3=3.5.10-r0 \
   musl=1.2.5-r24 \
