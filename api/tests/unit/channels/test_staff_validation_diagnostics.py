@@ -222,6 +222,13 @@ def test_staff_citation_cleanup_leaves_the_evidence_links(reply, expected):
         "Please post your trade ID.",
         "Can you paste a link to the ticket?",
         "Send me your account number.",
+        "Please post your transaction ID.",
+        "What's your full TXID?",
+        "What are your transaction details?",
+        "Can you share the transaction hash?",
+        "Provide the tx-id.",
+        "Paste the transaction IDs.",
+        "Send a screenshot of the transaction.",
     ],
 )
 def test_private_trade_details_are_not_solicited_in_public(reply):
@@ -237,6 +244,9 @@ def test_private_trade_details_are_not_solicited_in_public(reply):
         "Do not post a screenshot of the trade.",
         "You don't need to send us your trade ID. Check it locally.",
         "Check the payment amount locally.",
+        "Never share your transaction ID.",
+        "Check the transaction hash locally.",
+        "Do not post transaction details. Is the payout confirmed on-chain?",
         "Confirm receipt in your existing trade chat.",
     ],
 )

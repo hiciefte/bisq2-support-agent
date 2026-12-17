@@ -343,6 +343,11 @@ def test_private_guide_keeps_contact_link_without_historical_payout_link():
     preview = StaffContextService(llm).preview(
         StaffContextRequest(question="What happened to my payout?", evidence=[guide])
     )
+    payload = json.loads(llm.invoke.call_args.args[0])
+    assert payload["evidence"][0]["source_refs"] == [
+        "https://bisq.wiki/wiki/finding-your-mediator/"
+    ]
+    assert len(guide.source_refs) == 2  # Preserve the original evidence snapshot.
     assert "finding-your-mediator" in preview.rendered_note
     assert "/mediation/" not in preview.rendered_note
     assert "confirmed on-chain?" in preview.decision.reply

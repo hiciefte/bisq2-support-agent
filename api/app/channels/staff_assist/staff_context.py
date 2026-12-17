@@ -381,11 +381,13 @@ def _requests_public_trade_details(reply: str) -> bool:
     """Guard direct disclosure requests, preserving local and private checks."""
     text = " ".join(reply.casefold().replace("’", "'").split())
     details = (
-        r"(?:trade (?:amount|id|identifier)|(?:btc|payment|transaction) amount|"
+        r"(?:(?:trade|btc|payment|transaction) amount|"
+        r"(?:(?:trade|payment|transaction|tx)[ -]?(?:ids?|identifiers?|hash(?:es)?)|"
+        r"(?:transaction|trade|tx) details)|"
         r"(?:issue|ticket) (?:link|url)|link to (?:the |your )?(?:issue|ticket)|"
         r"(?:btc|bitcoin|wallet|deposit|payment) address|"
-        r"(?:trade|payment|account|wallet) screenshot|"
-        r"screenshot of (?:your |the )?(?:trade|payment|account|wallet)|"
+        r"(?:trade|payment|account|wallet|transaction) screenshot|"
+        r"screenshot of (?:your |the )?(?:trade|payment|account|wallet|transaction)|"
         r"payment (?:details|receipt)|account (?:number|details))\b"
     )
     for match in re.finditer(
@@ -400,7 +402,7 @@ def _requests_public_trade_details(reply: str) -> bool:
             return True
     return bool(
         re.search(
-            rf"\b(?:what (?:was |is )?(?:the |your )?(?:exact )?{details}"
+            rf"\b(?:what(?:'s| (?:was|is|are|were))? (?:the |your )?(?:exact |full )?{details}"
             r"|how much (?:btc |bitcoin )?did you (?:trade|pay|send))\b",
             text,
         )
@@ -474,7 +476,15 @@ class StaffContextService:
             for source in request.evidence
         }
         eligible = [
-            source
+            source.model_copy(
+                update={
+                    "source_refs": [
+                        ref
+                        for ref in source.source_refs
+                        if not has_unsafe_payout_reference(ref)
+                    ]
+                }
+            )
             for source in request.evidence
             if applicability[source.id]["eligible_for_reply"]
         ]
