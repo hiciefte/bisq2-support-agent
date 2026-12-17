@@ -250,6 +250,29 @@ class ContextTrialStore:
         missing usage, or cancellation keeps the entire reservation spent. Gate
         calls share the monetary bounds but never consume a note generation.
         """
+        return self._reserve_slot(
+            case_id,
+            kind=kind,
+            call_id=call_id,
+            input_tokens_bound=input_tokens_bound,
+            handoff=False,
+        )
+
+    def reserve_handoff(self, case_id: int, *, kind: str, call_id: str) -> str | None:
+        """Consume a draft slot without claiming a second provider call."""
+        return self._reserve_slot(
+            case_id, kind=kind, call_id=call_id, input_tokens_bound=0, handoff=True
+        )
+
+    def _reserve_slot(
+        self,
+        case_id: int,
+        *,
+        kind: str,
+        call_id: str,
+        input_tokens_bound: int,
+        handoff: bool,
+    ) -> str | None:
         trial = self.trial
         if not trial.spend_bounded:
             return "context_trial_spend_bound_required"
@@ -258,12 +281,14 @@ class ContextTrialStore:
             or not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", call_id)
             or type(case_id) is not int
             or type(input_tokens_bound) is not int
-            or not 0 < input_tokens_bound <= MAX_BUDGET_INPUT_TOKENS
+            or (handoff and kind == "gate")
+            or (not handoff and not 0 < input_tokens_bound <= MAX_BUDGET_INPUT_TOKENS)
         ):
             return "context_trial_invalid_call_bound"
+        output_bound = 0 if handoff else trial.max_output_tokens
         reserved = (
             input_tokens_bound * trial.input_nanodollars_per_token
-            + trial.max_output_tokens * trial.output_nanodollars_per_token
+            + output_bound * trial.output_nanodollars_per_token
         )
         with closing(sqlite3.connect(self.db_path, timeout=30)) as db, db:
             db.execute("BEGIN IMMEDIATE")
@@ -273,6 +298,15 @@ class ContextTrialStore:
             if reason:
                 return reason
             key = (trial.trial_id, case_id, kind, call_id)
+            if (
+                handoff
+                and not db.execute(
+                    "SELECT 1 FROM matrix_context_trial_spend WHERE trial_id=? "
+                    "AND escalation_id=? AND kind='gate' AND call_id=? AND status='settled'",
+                    (trial.trial_id, case_id, call_id),
+                ).fetchone()
+            ):
+                return "context_trial_case_not_reserved"
             if db.execute(
                 "SELECT 1 FROM matrix_context_trial_spend WHERE trial_id=? "
                 "AND escalation_id=? AND kind=? AND call_id=?",
@@ -313,14 +347,15 @@ class ContextTrialStore:
                 "INSERT INTO matrix_context_trial_spend "
                 "(trial_id, escalation_id, kind, call_id, started_at, utc_day, "
                 "input_tokens_bound, max_output_tokens, reserved_nanodollars, status) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'uncertain')",
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     *key,
                     now.isoformat(),
                     day,
                     input_tokens_bound,
-                    trial.max_output_tokens,
+                    output_bound,
                     reserved,
+                    "verified_handoff" if handoff else "uncertain",
                 ),
             )
             if kind != "gate":

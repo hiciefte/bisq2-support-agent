@@ -1601,8 +1601,10 @@ class StaffConversationCoordinator:
     ) -> None:
         case = await self.service.repository.get_by_id(snapshot.case_id)
         metadata = case.channel_metadata or {}
+        # A verified handoff consumes the same revision allowance as a
+        # generated draft. Provider usage is tracked separately.
         count = metadata.get("conversation_generation_count", 0) + int(
-            preview.model_called
+            preview.model_called or bool(getattr(preview, "rendered_note", None))
         )
         selected = set(selected_event_ids or [turn.event_id for turn in snapshot.turns])
         await self._change(

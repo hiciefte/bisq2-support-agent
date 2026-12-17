@@ -267,33 +267,46 @@ class DocumentRetriever:
             return None
         return " ".join(phrase.casefold().split())
 
-    def _staff_support_guide(self, query: str) -> RetrievedDocument | None:
+    def _staff_support_guide(
+        self, query: str, *, urgent_contact: bool = False
+    ) -> RetrievedDocument | None:
         """Recover one general guide when trade details obscure the support issue.
 
         Search the current index by topic, never by requester identifiers. Sparse
         hits are candidates only; the resolver still checks source applicability.
         """
-        if re.search(
-            r"\b(?:installer|installation|download|binary|executable|msi)\b",
-            query,
-            re.I,
-        ) and re.search(
-            r"\b(?:quarantin\w*|block(?:ed|ing)|flagged|untrusted|signature|verify|tamper\w*|malware)\b",
-            query,
-            re.I,
+        if (
+            not urgent_contact
+            and re.search(
+                r"\b(?:installer|installation|download|binary|executable|msi)\b",
+                query,
+                re.I,
+            )
+            and re.search(
+                r"\b(?:quarantin\w*|block(?:ed|ing)|flagged|untrusted|signature|verify|tamper\w*|malware)\b",
+                query,
+                re.I,
+            )
         ):
             terms = "signature files installer"
             title = r"\b(?:install\w*|download\w*|verification)\b"
             passage = r"\b(?:signatures?|signed)\b"
-        elif re.search(r"\bmediator\b", query, re.I) and re.search(
-            r"\b(?:contact|find|reach|unresponsive|silent|waiting|no (?:response|reply)|"
-            r"(?:not|never|neither|hasn['’]t|isn['’]t)\b.{0,80}\b(?:repl\w*|respond\w*|answer\w*))\b",
-            query,
-            re.I,
+        elif urgent_contact or (
+            re.search(r"\bmediator\b", query, re.I)
+            and re.search(
+                r"\b(?:contact|find|reach|notify|inform|crash\w*|inaccessible|unresponsive|silent|waiting|no (?:response|reply)|"
+                r"(?:not|never|neither|hasn['’]t|isn['’]t)\b.{0,80}\b(?:repl\w*|respond\w*|answer\w*))\b",
+                query,
+                re.I,
+            )
         ):
             terms = "get in touch mediator chat"
             title = r"\b(?:mediation|mediator)\b"
-            passage = r"\b(?:contact|get in touch|reach)\b.{0,80}\bmediator\b"
+            passage = (
+                r"\burgent attention\b.{0,80}\bMatrix\b"
+                if urgent_contact
+                else r"\b(?:contact|get in touch|reach)\b.{0,80}\bmediator\b"
+            )
         else:
             return None
 
@@ -1008,15 +1021,42 @@ class DocumentRetriever:
                 retrieval_scores.append(self._clamp_unit_interval(float(score)))
 
         if unique_docs and require_reranker_success and not detect_from_query:
-            guide = self._staff_support_guide(query)
-            if guide and self._dedupe_key_from_retrieved(guide) not in seen:
-                # Keep the primary hit and all original scores. Let the normal
-                # reranker reorder the expanded set when available.
-                candidate = _lc_with_retrieval_metadata(
-                    guide, retrieval_score=0.0, absolute_score=None, retrieval_rank=1
+            guides = [self._staff_support_guide(query)]
+            # A security block after payment needs two independent sources:
+            # installer verification and the urgent support route. Retrieve
+            # only general documentation, without sending the request twice.
+            if (
+                re.search(
+                    r"\b(?:installer|installation|download|binary|executable|msi)\b",
+                    query,
+                    re.I,
                 )
-                unique_docs.insert(1, candidate)
-                retrieval_scores.insert(1, 0.0)
+                and re.search(r"\b(?:quarantined|blocked|flagged)\b", query, re.I)
+                and re.search(
+                    r"\b(?:paid|sent (?:a |the |my )?(?:payment|fiat|bank transfer))\b",
+                    query,
+                    re.I,
+                )
+            ):
+                guides.append(self._staff_support_guide(query, urgent_contact=True))
+            position = 1
+            for guide in guides:
+                if guide is None:
+                    continue
+                key = self._dedupe_key_from_retrieved(guide)
+                if key in seen:
+                    continue
+                seen.add(key)
+                candidate = _lc_with_retrieval_metadata(
+                    guide,
+                    retrieval_score=0.0,
+                    absolute_score=None,
+                    retrieval_rank=position,
+                )
+                unique_docs.insert(position, candidate)
+                retrieval_scores.insert(position, 0.0)
+                position += 1
+            if position > 1:
                 for rank, doc in enumerate(unique_docs):
                     doc.metadata["_retrieval_rank"] = rank
 

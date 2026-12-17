@@ -157,6 +157,9 @@ def summarize(database: Path) -> list[dict[str, Any]]:
                 trial = trials.setdefault(
                     receipt["trial_id"], _empty(receipt["trial_id"])
                 )
+                # This consumes a delivery slot but has no provider usage.
+                if receipt["status"] == "verified_handoff":
+                    continue
                 kind = receipt["kind"]
                 if kind not in {"gate", "note", "update"}:
                     continue

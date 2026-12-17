@@ -186,3 +186,71 @@ def test_warnings_and_status_checks_remain_distinct_from_instructions(text):
         model(reply=text, action="question" if text.endswith("?") else "reply")
     ).preview(request())
     assert preview.rendered_note, preview.validation_diagnostic
+
+
+@pytest.mark.parametrize(
+    ("reply", "expected"),
+    [
+        ("Check Settings. [e1] Try again.", "Check Settings. Try again."),
+        ("Check Settings. [e1, e2]\n\nTry again.", "Check Settings.\n\nTry again."),
+        ("[e1] Check Settings. [e2]", "Check Settings."),
+        ("Error [e9] in Settings.", "Error [e9] in Settings."),
+        ("Open [e1](example).", "Open [e1](example)."),
+    ],
+)
+def test_staff_citation_cleanup_leaves_the_evidence_links(reply, expected):
+    evidence = [
+        request().evidence[0].model_copy(update={"id": key}) for key in ("e1", "e2")
+    ]
+    preview = StaffContextService(model(reply=reply, source_ids=["e1", "e2"])).preview(
+        request(evidence=evidence)
+    )
+    assert preview.decision.reply == expected
+    assert preview.decision.source_ids == ["e1", "e2"]
+    assert preview.rendered_note.count("https://bisq.wiki/Support") == 1
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "Could you share the issue link?",
+        "Can you tell us your trade ID?",
+        "For context, please post your trade ID here.",
+        "Can you post a screenshot of the trade?",
+        "Could you share your Bitcoin address?",
+        "Check locally. What BTC amount did you trade?",
+        "Please post your trade ID.",
+        "Can you paste a link to the ticket?",
+        "Send me your account number.",
+    ],
+)
+def test_private_trade_details_are_not_solicited_in_public(reply):
+    preview = StaffContextService(model(reply=reply)).preview(request())
+    assert preview.validation_diagnostic == "unsafe_reply"
+    assert not preview.rendered_note
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "Never share the issue link publicly.",
+        "Do not post a screenshot of the trade.",
+        "You don't need to send us your trade ID. Check it locally.",
+        "Check the payment amount locally.",
+        "Confirm receipt in your existing trade chat.",
+    ],
+)
+def test_local_checks_and_privacy_warnings_remain_available(reply):
+    assert StaffContextService(model(reply=reply)).preview(request()).rendered_note
+
+
+@pytest.mark.parametrize(
+    "reply", ["[e1]", "We [e1] refunded you.", "Please [e1] post your trade ID."]
+)
+def test_marker_removal_cannot_hide_a_violation(reply):
+    evidence = [request().evidence[0].model_copy(update={"id": "e1"})]
+    preview = StaffContextService(model(reply=reply, source_ids=["e1"])).preview(
+        request(evidence=evidence)
+    )
+    assert not preview.rendered_note
+    assert preview.validation_diagnostic == "unsafe_reply"

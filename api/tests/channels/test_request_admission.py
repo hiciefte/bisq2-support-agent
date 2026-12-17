@@ -412,14 +412,17 @@ async def test_new_request_needs_exact_candidate_requester_proof(coordinator, id
         service.classify(snapshot)
 
 
-async def test_helper_only_update_has_no_new_requester_facts(coordinator):
+@pytest.mark.parametrize("model_called", [True, False])
+async def test_helper_only_update_has_no_new_requester_facts(coordinator, model_called):
     old_id = await old_request(coordinator, "open")
     snapshot = await coordinator.snapshot(old_id, now_ms=11000)
     await coordinator.record_draft(
         snapshot,
-        NS(model_called=True, rendered_note="A draft"),
+        NS(model_called=model_called, rendered_note="A draft"),
         selected_event_ids=["$old"],
     )
+    case = await coordinator.service.repository.get_by_id(old_id)
+    assert case.channel_metadata["conversation_generation_count"] == 1
     await coordinator.ingest(
         turn(
             "$helper",

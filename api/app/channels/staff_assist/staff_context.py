@@ -28,6 +28,7 @@ from app.channels.staff_assist.staff_prompt import (
     STAFF_CONTEXT_PROMPT,
     SYNTHETIC_STAFF_EXAMPLES,
 )
+from app.channels.staff_assist.trade_handoff import trade_handoff
 from app.models.staff_validation import StaffValidationDiagnostic
 from app.prompts.runtime_policy import SAFETY_REFLEX_WARNING, should_apply_safety_reflex
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -360,6 +361,51 @@ def _diagnostic_question(text: str) -> bool:
     )
 
 
+def _without_source_markers(reply: str, cited: list[str]) -> str:
+    """The renderer supplies citations. Preserve literal text and Markdown links."""
+
+    def clean(match: re.Match[str]) -> str:
+        ids = re.split(r",[ \t]*", match["ids"])
+        return "" if all(key in cited for key in ids) else match[0]
+
+    text = re.sub(
+        r"(?<!\S)\[(?P<ids>e[0-9]+(?:,[ \t]*e[0-9]+)*)\](?:[ \t]+|(?=$|\n))",
+        clean,
+        reply,
+    )
+    return text.replace(" \n", "\n").strip()
+
+
+def _requests_public_trade_details(reply: str) -> bool:
+    """Guard direct disclosure requests, preserving local and private checks."""
+    text = " ".join(reply.casefold().replace("’", "'").split())
+    details = (
+        r"(?:trade (?:amount|id|identifier)|(?:btc|payment|transaction) amount|"
+        r"(?:issue|ticket) (?:link|url)|link to (?:the |your )?(?:issue|ticket)|"
+        r"(?:btc|bitcoin|wallet|deposit|payment) address|"
+        r"(?:trade|payment|account|wallet) screenshot|"
+        r"screenshot of (?:your |the )?(?:trade|payment|account|wallet)|"
+        r"payment (?:details|receipt)|account (?:number|details))\b"
+    )
+    for match in re.finditer(
+        rf"\b(?:share|post|paste|send|provide|upload|tell|show) (?:us |me )?"
+        rf"(?:your |the |a |an )?(?:exact |full |actual )?{details}",
+        text,
+    ):
+        if not re.search(
+            r"\b(?:never|do not|don't|must not|avoid|no need to|don't need to)(?: ever)? $",
+            text[: match.start()],
+        ):
+            return True
+    return bool(
+        re.search(
+            rf"\b(?:what (?:was |is )?(?:the |your )?(?:exact )?{details}"
+            r"|how much (?:btc |bitcoin )?did you (?:trade|pay|send))\b",
+            text,
+        )
+    )
+
+
 def _citations(source_ids: list[str], evidence: list[ContextEvidence]) -> str:
     sources = {source.id: source for source in evidence}
     links: list[str] = []
@@ -456,25 +502,39 @@ class StaffContextService:
             "evidence_applicability": applicability,
             "style_examples": self.examples,
         }
-        try:
-            response = self.llm.invoke(
-                json.dumps(payload, ensure_ascii=False),
-                system_content=STAFF_CONTEXT_PROMPT,
-            )
-        except Exception:
-            return _silence("generation_unavailable", model_called=True, **common)
-        raw = getattr(response, "content", None)
-        usage = getattr(response, "usage", None)
-        if hasattr(usage, "model_dump"):
-            usage = usage.model_dump()
-        if not isinstance(usage, dict):
-            usage = None
+        handoff = trade_handoff(request.question, eligible)
+        usage = None
+        raw = None
+        if handoff is None:
+            try:
+                response = self.llm.invoke(
+                    json.dumps(payload, ensure_ascii=False),
+                    system_content=STAFF_CONTEXT_PROMPT,
+                )
+            except Exception:
+                return _silence("generation_unavailable", model_called=True, **common)
+            raw = getattr(response, "content", None)
+            usage = getattr(response, "usage", None)
+            if hasattr(usage, "model_dump"):
+                usage = usage.model_dump()
+            if not isinstance(usage, dict):
+                usage = None
+        common["model_called"] = handoff is None
         diagnostic: StaffValidationDiagnostic = "invalid_response"
         try:
-            if not isinstance(raw, str):
-                raise ValueError("response content must be text")
-            diagnostic = "invalid_json"
-            decoded = json.loads(raw, object_pairs_hook=_unique_object)
+            if handoff is not None:
+                decoded = {
+                    "reply": handoff.reply,
+                    "staff_note": handoff.staff_note,
+                    "source_ids": list(handoff.source_ids),
+                    "action": "reply",
+                    "reason": "verified_trade_handoff",
+                }
+            else:
+                if not isinstance(raw, str):
+                    raise ValueError("response content must be text")
+                diagnostic = "invalid_json"
+                decoded = json.loads(raw, object_pairs_hook=_unique_object)
             diagnostic = "invalid_schema"
             try:
                 decision = StaffContextDecision.model_validate(decoded)
@@ -511,7 +571,6 @@ class StaffContextService:
                     raise ValueError("unsupported silence reason")
                 return _silence(
                     decision.reason,
-                    model_called=True,
                     usage=usage,
                     knowledge_gap=gap,
                     **common,
@@ -522,6 +581,14 @@ class StaffContextService:
             diagnostic = "unsafe_reply"
             if _unsafe_reply(decision.reply) or _unsafe_reply(decision.staff_note):
                 raise ValueError("protected invariant violated")
+            cleaned = _without_source_markers(decision.reply, decision.source_ids)
+            if (
+                not cleaned
+                or (cleaned != decision.reply and _unsafe_reply(cleaned))
+                or _requests_public_trade_details(cleaned)
+            ):
+                raise ValueError("unsafe or empty draft after citation cleanup")
+            decision = decision.model_copy(update={"reply": cleaned})
             if decision.action == "question":
                 diagnostic = "invalid_question"
                 if not _diagnostic_question(decision.reply):
@@ -590,7 +657,7 @@ class StaffContextService:
             return StaffContextPreview(
                 decision=decision,
                 rendered_note=rendered,
-                model_called=True,
+                model_called=handoff is None,
                 usage=usage,
                 money_at_risk=money_at_risk,
                 examples_source=self.examples_source,
@@ -603,9 +670,10 @@ class StaffContextService:
             # JSON and over-limit schema fields. Never log it or post it to Matrix.
             return _silence(
                 "invalid_model_output",
-                model_called=True,
                 usage=usage,
                 validation_diagnostic=diagnostic,
-                rejected_draft=raw if isinstance(raw, str) else repr(raw),
+                rejected_draft=(
+                    None if handoff else raw if isinstance(raw, str) else repr(raw)
+                ),
                 **common,
             )

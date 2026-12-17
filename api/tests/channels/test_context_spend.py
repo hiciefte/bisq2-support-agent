@@ -372,3 +372,36 @@ async def test_gate_refusal_does_not_spend_note_reservation(runtime_case):
     bundle.llm.invoke.assert_called_once()
     bundle.retrieve.assert_not_called()
     bundle.sender.assert_not_awaited()
+
+
+async def test_verified_handoff_needs_settled_matching_gate_and_uses_draft_slot(
+    tmp_path,
+):
+    store = ContextTrialStore(str(tmp_path / "trial.db"), spend_trial())
+
+    def claim(case_id=1, key="rev1", kind="note"):
+        return store.reserve_handoff(case_id, kind=kind, call_id=key)
+
+    assert claim() == "context_trial_case_not_reserved"
+    assert claim(kind="gate") == "context_trial_invalid_call_bound"
+    assert call(store, 1, kind="gate", call_id="rev1") is None
+    assert claim() == "context_trial_case_not_reserved"
+    assert store.settle_call(
+        1, kind="gate", call_id="rev1", usage={"input_tokens": 10, "output_tokens": 5}
+    )
+    assert claim(2) == "context_trial_case_not_reserved"
+    assert claim(key="rev2") == "context_trial_case_not_reserved"
+    assert await store.check(1) == "context_trial_case_not_reserved"
+    assert claim() is None
+    assert await store.check(1) is None
+    assert claim() == "context_trial_call_already_started"
+    assert (
+        call(store, 1, kind="note", call_id="rev2")
+        == "context_trial_call_already_started"
+    )
+    receipt = rows(store)[-1]
+    assert receipt["status"] == "verified_handoff"
+    assert receipt["reserved_nanodollars"] == receipt["max_output_tokens"] == 0
+    assert not store.settle_call(
+        1, kind="note", call_id="rev1", usage={"input_tokens": 1, "output_tokens": 1}
+    )

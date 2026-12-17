@@ -58,7 +58,7 @@ def draft():
     }
 
 
-async def setup(bundle, responses):
+async def setup(bundle, responses, *, source_text=None):
     await bundle.engine.close()
     settings = bundle.runtime.settings
     for key, value in dict(
@@ -90,7 +90,7 @@ async def setup(bundle, responses):
     bundle.rag.llm = llm
     bundle.llm = llm
     bundle.engine = MatrixContextRuntime(bundle.runtime)
-    source = context().event
+    source = context(body=source_text).event if source_text else context().event
     bundle.source_events = [source]
 
     def read(_room, event_id, **kwargs):
@@ -311,3 +311,154 @@ async def test_live_budget_refusal_spends_no_note_slot(runtime_case):
     assert case.channel_metadata.get("conversation_generation_count", 0) == 0
     assert case.channel_metadata["model_called"] is False
     bundle.sender.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "report",
+    [
+        "Someone requested my seed but I never disclosed it.",
+        "A supposed moderator just asked for my recovery words in a DM.",
+        "A fake support agent privately asked me for my wallet seed phrase.",
+        "I was asked to paste my private key into their chat.",
+        "Somebody is asking me to send them my mnemonic phrase.",
+        "I got a message requesting my seed words. I blocked the sender.",
+    ],
+)
+async def test_seed_solicitation_report_is_private_before_gate(runtime_case, report):
+    bundle = runtime_case
+    case = await setup(
+        bundle,
+        [gate([], category="not_a_request")],
+        source_text=report + " canary-datum",
+    )
+    meta = case.channel_metadata
+    assert meta["context_status"] == "needs_human"
+    assert meta["context_reason"] == "moderation_review_required"
+    assert "moderator" in meta["staff_note"] and "never to share" in meta["staff_note"]
+    assert "canary-datum" not in meta["staff_note"]
+    assert meta["conversation_last_gate_revision"] == meta["conversation_revision"]
+    assert meta["conversation_running_revision"] is None
+    assert meta["conversation_gate_call_status"] == "not_started"
+    assert not meta.get("staff_reply") and not meta.get("conversation_generation_count")
+    assert case.ai_draft_answer == "No Staff draft generated yet."
+    await incoming(bundle, bundle.source_events[0])
+    bundle.llm.invoke.assert_not_called()
+    bundle.retrieve.assert_not_called()
+    bundle.sender.assert_not_awaited()
+    no_public_delivery(bundle)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "My wallet asks for my seed phrase on restore.",
+        "A moderator never asked me for my private key.",
+        "Nobody asked me for my recovery words.",
+        "What if someone asked me to send my seed phrase?",
+        "Never respond if somebody is asking for my seed words.",
+        "Thanks, I know never to give out my seed.",
+        "Someone asked me how to back up my wallet seed phrase.",
+        "> A scammer asked me to send my private key.\n\nIs that a typical warning?",
+    ],
+)
+async def test_ordinary_seed_discussion_still_reaches_gate(runtime_case, text):
+    bundle = runtime_case
+    case = await setup(bundle, [gate([], category="not_a_request")], source_text=text)
+    assert case.channel_metadata["context_reason"] == "conversation_not_a_request"
+    bundle.llm.invoke.assert_called_once()
+    bundle.sender.assert_not_awaited()
+    no_public_delivery(bundle)
+
+
+async def test_peer_secret_report_does_not_escalate_unrelated_request(runtime_case):
+    bundle = runtime_case
+    await setup(
+        bundle, [gate([], category="not_a_request"), gate(["$followup"]), draft()]
+    )
+    event(
+        bundle,
+        "$neighbor",
+        "Someone asked me for my seed words.",
+        sender="@other:example.org",
+    )
+    case = await incoming(
+        bundle, event(bundle, "$followup", "Where do I open mediation?")
+    )
+    assert case.channel_metadata["context_status"] == "delivered"
+    no_public_delivery(bundle)
+
+
+async def test_report_during_active_request_keeps_prior_delivery(runtime_case):
+    bundle = runtime_case
+    initial = await setup(bundle, [gate(["$source"]), draft()])
+    case = await incoming(
+        bundle,
+        event(
+            bundle,
+            "$warning",
+            "A fake moderator requested my seed.",
+            relation="$source",
+        ),
+    )
+    meta = case.channel_metadata
+    assert meta["context_reason"] == "moderation_review_required"
+    assert meta["model_called"] is True
+    assert meta["model_call_status"] == "completed"
+    assert meta["conversation_generation_count"] == 1
+    assert meta["staff_note_history"] == initial.channel_metadata["staff_note_history"]
+    assert case.ai_draft_answer == initial.ai_draft_answer
+    assert bundle.llm.invoke.call_count == 2
+    assert bundle.sender.await_count == 2
+    no_public_delivery(bundle)
+
+
+async def test_report_redacted_after_verification_cannot_set_note(
+    runtime_case, monkeypatch
+):
+    from app.channels.staff_assist.context_runtime import ContextReviewStore
+
+    bundle = runtime_case
+    update = ContextReviewStore.update
+    invalidated = False
+
+    async def redact_before_save(store, case_id, **kwargs):
+        nonlocal invalidated
+        if kwargs.get("reason") == "moderation_review_required":
+            coordinator = bundle.engine._conversation_coordinator()
+            source = bundle.source_events[0]
+            snapshot = await coordinator.snapshot(
+                case_id, now_ms=source.server_timestamp
+            )
+            await coordinator.invalidate_visible_event(snapshot, source.event_id)
+            invalidated = True
+        await update(store, case_id, **kwargs)
+
+    monkeypatch.setattr(ContextReviewStore, "update", redact_before_save)
+    case = await setup(bundle, [], source_text="An agent requested my recovery phrase.")
+    assert invalidated
+    assert not case.channel_metadata.get("staff_note")
+    assert case.channel_metadata["context_reason"] != "moderation_review_required"
+    bundle.llm.invoke.assert_not_called()
+    bundle.sender.assert_not_awaited()
+    no_public_delivery(bundle)
+
+
+async def test_report_does_not_override_disabled_policy(runtime_case, monkeypatch):
+    bundle = runtime_case
+    verify = MatrixContextRuntime._verify_conversation_anchor
+
+    async def disable_after_read(engine, snapshot):
+        reason = await verify(engine, snapshot)
+        policy = engine.runtime.resolve_optional("channel_autoresponse_policy_service")
+        policy.get_policy("matrix").generation_enabled = False
+        return reason
+
+    monkeypatch.setattr(
+        MatrixContextRuntime, "_verify_conversation_anchor", disable_after_read
+    )
+    case = await setup(bundle, [], source_text="Support asked for my recovery words.")
+    assert not case.channel_metadata.get("staff_note")
+    assert case.channel_metadata["context_reason"] == "review_or_policy_changed"
+    bundle.llm.invoke.assert_not_called()
+    bundle.sender.assert_not_awaited()
+    no_public_delivery(bundle)

@@ -228,6 +228,39 @@ _MODERATION_HANDOFF = (
 )
 
 
+_IMPERSONATION_HANDOFF = (
+    "Flag possible impersonation for moderator review. Remind the requester "
+    "never to share recovery words or private keys. Do not request them as evidence."
+)
+
+
+def _reported_secret_request(text: str) -> bool:
+    """A first-person report of solicitation needs review even without a question."""
+    for clause in re.split(r"[.!?;\n]", text.casefold().replace("’", "'")):
+        clause = " ".join(clause.split())
+        if clause.startswith((">", "`", '"', "“")):
+            continue
+        match = re.search(
+            r"\b(?:someone|somebody|person|user|admin(?:istrator)?|moderator|"
+            r"support|agent|helper|scammer|impersonator|stranger|message|dm|"
+            r"they|he|she|i (?:was|am|got))\b"
+            r"(?:\s+(?:has|had|just|privately|also|is|was|been|recently|directly)){0,4}"
+            r"\s+(?:asked|asking|requested|requesting|demanded|demanding|told)"
+            r"(?: me)?(?: for| to (?:share|send|paste|give|reveal|provide|disclose)"
+            r"(?: them| him| her)?)? my (?:wallet )?"
+            r"(?:seed(?: phrase| words?)?|recovery (?:phrase|words?)|"
+            r"mnemonic(?: phrase)?|private keys?)\b",
+            clause,
+        )
+        # A refusal after the solicitation does not negate the report.
+        if match and not re.search(
+            r"\b(?:if|suppose|hypothetically|no|nobody|never|not|\w+n't)\b",
+            clause[: match.start()],
+        ):
+            return True
+    return False
+
+
 def _review_handoff(question: str, *, at_risk: bool) -> str:
     """Fixed Admin-only checks for withheld drafts. Never echo user or model text."""
     if not at_risk:
@@ -237,10 +270,7 @@ def _review_handoff(question: str, *, at_risk: bool) -> str:
         question,
         re.I,
     ):
-        return (
-            "Flag possible impersonation for moderator review. Remind the requester "
-            "never to share recovery words or private keys. Do not request them as evidence."
-        )
+        return _IMPERSONATION_HANDOFF
     if re.search(r"\b(?:disputes?|mediat\w*|arbitrat\w*)\b", question, re.I):
         return (
             "Check whether the requester can open the trade and read any dispute notice. "
@@ -281,17 +311,32 @@ class ContextReviewStore:
         reason: str | None = None,
         answer: str | None = None,
         sources: list[dict[str, Any]] | None = None,
+        expected_revision: int | None = None,
         **metadata: Any,
     ) -> None:
         async with aiosqlite.connect(self.db_path) as db:
             await db.execute("BEGIN IMMEDIATE")
             cursor = await db.execute(
-                "SELECT channel_metadata FROM escalations WHERE id=?", (case_id,)
+                "SELECT channel_metadata, status FROM escalations WHERE id=?",
+                (case_id,),
             )
             row = await cursor.fetchone()
             if row is None:
                 raise RuntimeError("Context case no longer exists")
             merged = json.loads(row[0] or "{}")
+            # A source change can arrive while a verified report waits for
+            # this write lock. Only the worker holding this revision can route it.
+            if expected_revision is not None and (
+                row[1] not in {"pending", "in_review"}
+                or merged.get("conversation_revision") != expected_revision
+                or merged.get("conversation_running_revision") != expected_revision
+                or merged.get("conversation_admission_pending")
+                or merged.get("conversation_resolved")
+                or merged.get("conversation_delivery_uncertain")
+                or merged.get("conversation_staff_replied")
+                or merged.get("conversation_staff_replied_after_draft")
+            ):
+                return
             merged.update(metadata)
             if status is not None:
                 merged["context_status"] = status
@@ -941,6 +986,33 @@ class MatrixContextRuntime:
                 policy = self.runtime.resolve_optional(
                     "channel_autoresponse_policy_service"
                 )
+                # Only the verified requester's current, sanitized anchor is
+                # eligible. Neither neighboring messages nor model text can
+                # trigger this private escalation or become its contents.
+                anchor = snapshot.anchor
+                if (
+                    anchor is not None
+                    and not self._closed
+                    and is_staff_context_enabled(policy, "matrix")
+                    and _reported_secret_request(anchor.text)
+                ):
+                    await store.update(
+                        case_id,
+                        status="needs_human",
+                        reason="moderation_review_required",
+                        expected_revision=snapshot.revision,
+                        staff_note=_IMPERSONATION_HANDOFF,
+                        conversation_last_gate_revision=snapshot.revision,
+                        conversation_gate_call_status="not_started",
+                        # A follow-up report did not erase a previous draft.
+                        model_called=metadata.get("model_called", False),
+                        model_call_status=metadata.get(
+                            "model_call_status", "not_started"
+                        ),
+                    )
+                    await coordinator.finish(snapshot)
+                    claimed = None
+                    continue
                 gate_llm = BudgetedContextLLM(
                     self._trial_store(),
                     self.runtime.rag_service.llm,
@@ -1833,6 +1905,39 @@ class MatrixContextRuntime:
             return staff_service.preview(request)
 
         preview = await asyncio.to_thread(generate_preview)
+        if (
+            spend_bounded
+            and not preview.model_called
+            and preview.rendered_note
+            and preview.decision.reason == "verified_trade_handoff"
+        ):
+            # A settled classifier alone never permits delivery. Claim the
+            # same note/update slot as a generated draft, without model spend.
+            reason = "context_trial_case_not_reserved"
+            if conversation_snapshot is not None:
+                reason = await asyncio.to_thread(
+                    self._conversation_coordinator().request_call_guard,
+                    conversation_snapshot,
+                )
+                if not reason:
+                    reason = await asyncio.to_thread(
+                        self._trial_store().reserve_handoff,
+                        case_id,
+                        kind=conversation_snapshot.kind,
+                        call_id=conversation_snapshot.version,
+                    )
+            if reason:
+                await store.update(
+                    case_id,
+                    status="deferred",
+                    reason=reason,
+                    **{
+                        **versions,
+                        "model_called": False,
+                        "model_call_status": "not_started",
+                    },
+                )
+                return False
         if budgeted_llm is not None and budgeted_llm.reason:
             await store.update(
                 case_id,

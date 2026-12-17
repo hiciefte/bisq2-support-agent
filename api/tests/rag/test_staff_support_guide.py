@@ -164,3 +164,43 @@ def test_real_qdrant_supplement_uses_only_the_sparse_index():
     client.query_points.assert_called_once()
     assert client.query_points.call_args.kwargs["using"] == "sparse"
     embeddings.embed_query.assert_not_called()
+
+
+def test_post_payment_block_retrieves_independent_urgent_contact_guide():
+    installer = article("Installation", "Verify the signature.", "install")
+    contact = article(
+        "Finding a mediator",
+        "An issue needing urgent attention can use Matrix.",
+        "route",
+    )
+    backend = backend_with()
+    backend.retrieve_hybrid.side_effect = [[installer], [contact]]
+    docs, scores = retrieve(
+        backend, "I paid. The installer was blocked. Can I check the trade?"
+    )
+    assert [doc.metadata["_retrieved_id"] for doc in docs] == [
+        "trade",
+        "install",
+        "route",
+        "offer",
+    ]
+    assert scores == [0.9, 0.0, 0.0, 0.9]
+    assert [c.args[0] for c in backend.retrieve_hybrid.call_args_list] == [
+        "signature files installer",
+        "get in touch mediator chat",
+    ]
+    assert all(
+        c.kwargs["semantic_weight"] == 0 for c in backend.retrieve_hybrid.call_args_list
+    )
+
+
+def test_failed_second_supplement_does_not_remove_first_guide():
+    installer = article("Installation", "Verify the signature.", "install")
+    backend = backend_with()
+    backend.retrieve_hybrid.side_effect = [[installer], RuntimeError()]
+    docs, _ = retrieve(backend, "I sent a payment. My installer was quarantined.")
+    assert [doc.metadata["_retrieved_id"] for doc in docs] == [
+        "trade",
+        "install",
+        "offer",
+    ]
